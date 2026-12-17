@@ -20,7 +20,7 @@ AMD-focused compatibility layer and launcher for running the **Xbox Series versi
 - **Live F10 switching.** While XeSS frame generation is active, switch **2× / 3× / 4× / Off** in-game without restarting. Frame generation *technology* (FSR 4 vs XeSS) still requires a restart.
 - **Smart RX 7000 and older handling.** RX 9000 can choose FSR 4 or XeSS. RX 7000 and older are forced to XeSS, with FSR 4 frame generation greyed out and explained in the launcher.
 - **Real stability fixes.** GPU use-after-free on F10 frame-generation off, startup RT `ExecuteIndirect` crash, breakable-glass flicker, missing rain, night-light/glass stripes, and VRAM paging guards are all included.
-- **Modern overlays and launcher.** F9 performance cockpit, F10 console-style settings menu, GPU/CPU/VRAM telemetry, 13 launcher languages, and in-game English / Chinese overlays.
+- **Modern overlays and launcher.** Frosted-glass (glassmorphism) UI styling, F9 performance cockpit, F10 console-style settings menu, GPU/CPU/VRAM telemetry, 13 launcher languages, and in-game English / Chinese overlays.
 
 ---
 
@@ -57,6 +57,13 @@ Runtime DLLs are **not** bundled with the win64 archive. Install them online fro
 | XeSS 3× | 3 | Yes | XeFGPacing | Yes |
 | XeSS 4× | 4 | Yes (up to 3 interpolated frames) | XeFGPacing | Yes |
 | FSR 4 frame generation | 2 max | — | — | — |
+
+### Why not FSR 3 frame generation
+
+- FSR 3 frame generation has known compatibility issues in this AMD pipeline (visual or stability problems), so it is not the recommended path.
+- RX 9000: prefer FSR 4 frame generation (up to 2×), or switch to XeSS for 2×/3×/4×.
+- RX 7000 and older: FSR 4 frame generation is unavailable and FSR 3 frame generation is avoided; use XeSS 2×/3×/4× instead.
+- FSR 4 frame generation itself tops out at 2×; multi-frame 3×/4× is provided by the XeSS path with XeFGPacing.
 
 ### Measured performance (RX 9070, XeSS 4×)
 
