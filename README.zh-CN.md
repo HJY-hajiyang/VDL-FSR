@@ -1,21 +1,55 @@
-# VDL-FSR
+# VDL-FSR 0.4.0
 
 [English](README.md) · **简体中文**
 
 面向 **AMD Radeon 显卡** 的 Xbox Series 兼容层与启动器：在 Windows PC 上运行你自备的 Xbox Series 版本游戏，集成 **FSR 4 超分**、**XeSS 2× / 3× / 4× 帧生成**、**XeFGPacing 多帧节拍控制**，以及 F9 性能面板与 F10 游戏内设置菜单。
 
-> **需要自备游戏副本。** 本仓库只包含源码、工具与文档，不包含游戏本体、游戏素材、存档、缓存、专有 SDK 二进制或反作弊绕过。本项目与游戏开发商/发行商及 AMD / Intel / NVIDIA 无隶属关系。
+> **需要自备游戏副本。** 本仓库只包含源码、工具与文档，不包含游戏本体、游戏资源、存档、缓存、专有 SDK 二进制或反作弊绕过。本项目与游戏开发商/发行商及 AMD / Intel / NVIDIA 无隶属关系。
 
 ---
 
-## 为什么选择 VDL-FSR
+## 现状
 
-- **AMD 单链路简化配置**：超分自动选型。RX 9000 使用 FSR 4 FP8；RX 7000 / 6000 在驱动达标时使用 FSR 4 INT8，否则自动回退 FSR 3.1.6。
-- **XeSS 3× / 4× 帧生成**：对 `libxess_fg.dll 1.3.1.78` 做内存多帧解锁，并加入 XeFGPacing 节拍调度，避免生成帧突发导致“数值 3×/4×、体感 1×”。
-- **F10 运行中热切换**：XeSS 帧生成运行中可在 **2× / 3× / 4× / 关闭** 之间即时切换，无需重启；帧生成技术（FSR 4 / XeSS）切换仍需重启生效。
-- **RX 7000 及更早系列强制 XeSS**：启动器中 FSR 4 补帧选项置灰并显示黄色说明；RX 9000 可选 FSR 4 或 XeSS。
-- **稳定性与画质修复**：F10 关闭帧生成崩溃（0x887A0006）、启动光追 `ExecuteIndirect` 崩溃、车玻璃闪烁、雨滴缺失、夜间灯光/玻璃条纹、显存分页保护等。
-- **界面与体验**：F9 性能座舱、F10 主机控制台、GPU/CPU/显存遥测、13 种启动器语言（默认英文）、游戏内中英文覆盖层。
+- **0.4.0 正式版**：已在 Radeon RX 9070（15.8 GiB）上实测 XeSS 3× / 4× 帧生成与 XeFGPacing。
+- 官方 Intel XeSS 帧生成最高 2×；本 0.4.0 对 `libxess_fg.dll 1.3.1.78` 做内存多帧解锁，支持 **XeSS 2× / 3× / 4×**，并在 3× / 4× 下启用节拍调度。
+- **RX 9000**：超分 FSR 4 FP8；帧生成可选 FSR 4 或 XeSS。
+- **RX 7000 / 6000**：超分在驱动支持时走 FSR 4 INT8，否则自动回退 FSR 3.1.6；帧生成强制 XeSS（FSR 4 补帧不可选，启动器有黄色说明）。
+- **启动器默认英文**，支持 13 种语言，可切换简体中文；Play 页、F9 / F10 文案均已本地化。
+- 帧生成技术的切换（FSR 4 / XeSS）需要重启；XeSS 已开启时，倍率 **Off / 2× / 3× / 4×** 可在 F10 中热切换。
+
+---
+
+## 核心亮点
+
+- **AMD 内置 XeSS 4× 帧生成**：不依赖 OptiScaler 等外部代理注入，直接在主程序内对官方 `libxess_fg.dll 1.3.1.78` 做校验后内存解锁，失败自动回滚并回退 2×。
+- **XeFGPacing 多帧节拍控制**：解决“数值 4× 但体感 1×”的生成帧突发问题，让 3× / 4× 生成帧按时间槽均匀输出。优先走 Provider 自有调度器，调度器不活跃时回退 QPC 墙钟节拍。
+- **F10 实时热切换**：XeSS 活跃时无需重启即可在 Off / 2× / 3× / 4× 之间切换；只切换帧生成技术（FSR 4 / XeSS）需要重启。
+- **FSR 4 自动选型**：RX 9000 默认 FSR 4 FP8；RX 7000 / 6000 在驱动支持时走 FSR 4 INT8，否则自动回退 FSR 3.1.6。
+- **FSR 4 / XeSS 自动分流**：RX 9000 可选 FSR 4 或 XeSS；RX 7000 及更早强制 XeSS，并在启动器置灰 FSR 4 补帧并给出说明。
+- **真实的稳定性修复**：F10 关闭帧生成崩溃（`0x887A0006`）、启动光追 `ExecuteIndirect` 崩溃、车玻璃闪烁、雨滴缺失、夜间灯光/玻璃条纹、显存分页保护等。
+- **一体化启动器**：Play 快速画质、运行库管理、存档备份与导入、着色器预热、Mods 管理、日志查看、13 种语言、F9/F10 覆盖层。
+
+---
+
+## 帧生成选择矩阵
+
+| 显卡 | 超分 | 帧生成 | 最高倍率 |
+| --- | --- | --- | --- |
+| RX 9000（RDNA 4） | FSR 4 FP8 | FSR 4 帧生成（默认）或 XeSS | FSR 4：2× · XeSS：4× |
+| RX 7000 / 6000 | 驱动支持时 FSR 4 INT8，否则 FSR 3.1.6 | 仅 XeSS | 4× |
+| 更早的 Radeon | 支持时 FSR 3.1.6 | 仅 XeSS | 4× |
+
+> **XeSS 3× / 4× 要求**：`xess\libxess_fg.dll` 必须为 **1.3.1.78**（Intel XeSS SDK 3.0.2）。其他版本校验失败会自动回退 2×。首次启动选择 XeSS 作为帧生成技术以创建 XeSS 交换链；启动后可在 F10 中热切换 Off / 2× / 3× / 4×。
+
+### 模式对比
+
+| 项目 | 关闭 / 原生 | XeSS 2× | XeSS 3× | XeSS 4× |
+| --- | --- | --- | --- | --- |
+| 每真实帧输出画面 | 1 | 2 | 3 | 4 |
+| 多帧解锁 | 否 | 否 | 是 | 是（最高 3 个插值帧） |
+| 节奏控制 | — | 原生 2× 节奏 | XeFGPacing | XeFGPacing |
+| F10 运行中切换 | — | 支持 | 支持 | 支持 |
+| FSR 4 帧生成 | — | 最高 2× | 不可用 | 不可用 |
 
 ---
 
@@ -29,94 +63,205 @@
    - AMD FidelityFX（FSR 4 / FSR 3）
    - Intel XeSS 3.0.2（`libxess.dll`、`libxess_fg.dll`、`libxell.dll`）
    - SDL3
-5. 调整画面设置，点击 **Play**。
+5. 在 Play 页选择显卡预设、分辨率、超分与帧生成（想要 3×/4× 请将 Frame generator 设为 **XeSS**），点击 **Play**。
 
 运行库 DLL **不随 win64 包附带**，可在启动器运行库页联网安装，或手动导入离线运行库整合包。
 
-### 帧生成选择表
+### 选项表
 
-| 显卡 | 超分 | 帧生成 | 最高倍率 |
-| --- | --- | --- | --- |
-| RX 9000（RDNA 4） | FSR 4 FP8 | FSR 4 帧生成（默认）或 XeSS | FSR 4：2× · XeSS：4× |
-| RX 7000 / 6000 | 支持时 FSR 4 INT8，否则 FSR 3.1.6 | 仅 XeSS | 4× |
-| 更早 Radeon | 支持时 FSR 3.1.6 | 仅 XeSS | 4× |
-
-> **XeSS 3× / 4× 要求：** `xess\libxess_fg.dll` 必须为 **1.3.1.78**（Intel XeSS SDK 3.0.2）。其他版本校验不通过会自动回退 2×。XeSS 需在启动时开启以创建交换链；启动后可在 F10 中实时切换 关闭 / 2× / 3× / 4×。
-
-### 游戏内按键
-
-- **F9**：切换性能面板（关闭 → 精简 → 完整）
-- **F10**：打开/关闭设置菜单（画面、高级、操控）
+| 选项 | 可选值 | 说明 |
+| --- | --- | --- |
+| Console profile | Series S / Series X | Series S 占用更少显存，Series X 画面细节更多 |
+| Resolution | 2560×1440、1920×1080 等 | 输出分辨率 |
+| Upscaler | Auto / Native / Quality / Balanced / Performance | 超分模式，Auto 按显卡自动选型 |
+| Frame generation | Off / 2× / 3× / 4× | 选择 XeSS 时支持 2×/3×/4× |
+| Frame generator | FSR 4 / XeSS | 切换技术需重启；RX 7000 及更早仅 XeSS |
+| FPS cap | Auto / 20 / 30 / 40 / 60 | 帧率上限 |
+| 启动器语言 | 13 种，默认 English | 设置 → Game & Launcher → Launcher Language |
+| 游戏内热键语言 | 跟随启动器 / 英文 / 中文 | 影响 F9 / F10 覆盖层语言 |
 
 ---
 
-## 运行需求
+## 启动器功能
+
+- **Play**：显示显卡与显存、游戏目录、运行库状态、着色器状态；快速调整分辨率、超分、帧生成、帧率上限；一键着色器预热与启动。
+- **运行库**：统一管理 D3D12 Agility SDK、AMD FidelityFX、Intel XeSS 3.0.2、SDL3，支持联网安装与离线导入，带 SHA-256 校验，XeSS 已设为必需运行库。
+- **存档（Saves）**：查看当前存档、手动备份、更新/导入前自动备份、恢复备份、从其他安装目录导入。
+- **Mods**：管理额外 Mods 文件夹，识别 `.dll` / `.asi` 模组。
+- **日志（Logs）**：应用内查看启动日志、运行器输出与错误状态，便于反馈。
+- **设置（Settings）**：默认英文、窗口大小与最大化状态记忆、界面缩放、桌面快捷方式、F9/F10 字体大小、PlayStation 输入与 DualSense 自适应扳机 / 灯条选项等。
+- **着色器预热**：提前翻译并缓存管线，减少首次进入游戏时的编译卡顿。
+
+---
+
+## 首次启动
+
+- 第一次启动会编译着色器与渲染管线，耗时取决于 CPU 与缓存状态；启动器顶部会显示“正在编译渲染管线”进度。
+- 已经编译的内容会被缓存，后续启动更快；建议非首次启动前先点一次 **Prepare shaders**。
+- 如果首次启动过程中游戏关闭，直接重新启动即可，已完成的缓存会保留。
+- F9：切换性能覆盖层（Off → 精简 → 完整）；F10：打开游戏内设置菜单（画面 / 高级 / 操控）。
+- 在 F10 → Picture 中可以看到 `Frame generation = 4x`、`Frame generator = xess`，并标注 `at once` / `next start`。
+
+---
+
+## AMD 上的性能
+
+> 以下为本机日志实测样本，**不是受控基准**：场景、画质、驱动与后台负载未统一控制，只用于说明 4× 倍率与 XeFGPacing 的实际计数/节奏表现。
+
+### RX 9070 · XeSS 4× 日志实测
+
+测试卡：AMD Radeon RX 9070 15.8 GiB；渲染器：VDL-FSR 0.4.0；帧生成：XeSS 4×；日志时间 2026-12-17。
+
+| 指标 | 读数 |
+| --- | --- |
+| 真实帧间隔（real frame） | 25.6–26.1 ms（约 38.3–39.0 fps） |
+| 单生成帧目标间隔 | 6.41–6.53 ms/frame |
+| 输出展示帧 | 38.2–38.8 presents/s；152.8–155.3 pictures/s（约 4×） |
+| Pacing gap | 平均 12.9 ms / 最小 6.2–6.4 ms / 最大 21.5–33.4 ms |
+| Scheduler 调用 | 0 refused；平均调度内耗时 8.7–8.9 ms |
+| 5 秒窗口最长 Present 间隔 | 多数窗口 26.9–45.2 ms，0 次超过 50 ms |
+
+日志中的关键行示例：
+
+```text
+XeFG pacing: 4X, real frame 25.66 ms (39.0 fps), target 6.42 ms/frame;
+gap 12.90 avg / 6.24 min / 21.51 max ms over 388 frames;
+scheduler 2209 calls, 0 refused, 8.87 ms avg inside;
+deadlines 3310 calls, 1104 rebased, 1101 clamped
+```
+
+### 不同倍率日志样本
+
+| 模式 | 真实帧 presents/s | 输出 pictures/s | 输出倍率 | 节奏控制 |
+| --- | --- | --- | --- | --- |
+| XeSS 2× | 43.2 | 86.4 | 2.0× | Provider 原生 2× 节奏 |
+| XeSS 3× | 38.3 | 115.0 | 3.0× | XeFGPacing |
+| XeSS 4× | 38.5 | 154.1 | 4.0× | XeFGPacing |
+
+> 上表来自本机不同时间的日志窗口，仅用于说明计数倍率与调度关系；不是同一场景的严格帧率对比，也不能代表 RX 7000 / 6000 的性能。
+
+---
+
+## 对比表格
+
+### VDL-FSR 0.4.0 与上游 VODKA-rdna 的差异
+
+| 能力 | VODKA-rdna | VDL-FSR 0.4.0 |
+| --- | --- | --- |
+| AMD 超分 | FSR 3.1.6 | RX 9000：FSR 4 FP8；RX 7000 / 6000：驱动支持时 FSR 4 INT8，否则 FSR 3.1.6 |
+| AMD 帧生成 | FSR 帧生成 2× | FSR 4 帧生成 2×；XeSS 2× / 3× / 4× |
+| XeSS 多帧解锁 | 官方上限 2× | 对 `libxess_fg.dll 1.3.1.78` 做校验后内存解锁，最高 4× |
+| 多帧节拍控制 | — | XeFGPacing（3× / 4×） |
+| 运行中切换倍率 | — | XeSS 活跃时 F10 切换 Off / 2× / 3× / 4× |
+| 启动器 | vodka-launcher | 默认英文、13 种语言、运行库管理、存档备份、Mods、日志、着色器预热 |
+| 帧生成选择逻辑 | — | RX 9000 可选 FSR 4 / XeSS；RX 7000 及更早强制 XeSS 并说明原因 |
+
+> 表中上游能力仅按 VODKA-rdna 公开说明概括；不同分支版本可能存在差异。帧率、稳定性与画质表现取决于显卡、驱动、游戏版本与场景。
+
+### 推荐选择
+
+| 场景 | 推荐设置 |
+| --- | --- |
+| RX 9000 追求最高补帧倍率 | Frame generator = **XeSS**，Frame generation = **4×** |
+| RX 9000 想用 FSR 4 补帧 | Frame generator = **FSR 4**，Frame generation = **2×** |
+| RX 7000 / 6000 超分 | Upscaler = Auto（驱动支持时 FSR 4 INT8，否则 FSR 3.1.6） |
+| RX 7000 及更早补帧 | Frame generator = **XeSS**，2× / 3× / 4× 任选 |
+| 想要更稳的真实帧节奏 | 先看 F9 的 1% low / 最长帧，再尝试 3× 或 2× |
+
+---
+
+## 稳定性修复
+
+本分支已包含：
+
+- 修复 F10 关闭帧生成时的 GPU use-after-free 崩溃（`0x887A0006`）。
+- 修复启动光追 `ExecuteIndirect` 崩溃。
+- 修复可破坏玻璃闪烁。
+- 修复雨滴缺失。
+- 修复夜间灯光 / 玻璃条纹。
+- 显存分页保护，减少显存压力导致的异常。
+- XeSS 热切换后清理历史，减少残影 / 延迟状态干扰。
+
+---
+
+## 日志与故障排查
+
+- 日志位置：启动器目录下 `logs\launcher.log`。
+- XeSS 相关日志关键词：
+  - `XeSS frame generation: its swap chain presents`：启动时实际倍率与解锁状态
+  - `XeSS frame generation: ... presents a second, ... pictures shown`：每 5 秒真实帧与输出帧计数
+  - `XeFG pacing:`：4× 节拍、gap、scheduler refused、deadline 统计
+  - `XeSS frame generation: multiplier switched at once`：F10 运行中切换成功
+- 常用开关：
+  - `LARP_XESS_FG=2|3|4`：启动时强制 XeSS 倍率（必要时）
+  - `LARP_XESS_FG_PACING=0`：关闭 XeFGPacing，仅用于排查
+  - `LARP_XESS_FG=0`：启动时关闭 XeSS 帧生成
+- 如果 XeSS 3× / 4× 没有生效，先检查：
+  1. `xess\libxess_fg.dll` 是否为 `1.3.1.78`
+  2. 日志是否出现 `unlocked=4` 或校验失败回退
+  3. 启动时 Frame generator 是否选择了 XeSS
+  4. 是否被 FSR 4 的 2× 上限限制
+
+---
+
+## 要求
 
 - Windows 10 / 11 x64
 - 支持 Direct3D 12、Shader Model 6.6 与硬件光线追踪的 AMD Radeon 显卡
-- 支持 AVX2 的 x86-64-v3 处理器
-- 自备合法的 Xbox Series 版本游戏副本
-- Direct3D 12 Agility SDK、AMD FidelityFX、Intel XeSS 3.0.2、SDL3
-- RX 7000 / 6000 使用 FSR 4 INT8 需要较新 Adrenalin 驱动（26.6.2+ / 26.10.1+），否则自动回退 FSR 3.1.6
+- 支持 AVX2 的 x86-64-v3 CPU
+- 你自备的 Xbox Series 版本游戏副本
+- Direct3D 12 Agility SDK、AMD FidelityFX、Intel XeSS 3.0.2、SDL3（可通过启动器安装或导入）
+- RX 7000 / 6000 FSR 4 INT8 需要较新的 Adrenalin 驱动；否则回退 FSR 3.1.6
 - NVIDIA 显卡请使用 [VODKA](https://github.com/skuza-oss/vodka)
 
 ---
 
 ## 从源码构建
 
-前置：Rust 工具链（见 `rust-toolchain.toml`）、Node.js + npm、Windows 构建工具。
+前置：Rust toolchain（见 `rust-toolchain.toml`）、Node.js + npm、Windows 构建工具。
 
 ```bash
-# 1) 主程序
+# 主程序
 cargo build --release -p larp
-# 产物：target/release/vodka.exe（发布时重命名为 vdl-fsr.exe）
+# 输出：target/release/vodka.exe（发布时命名为 vdl-fsr.exe）
 
-# 2) 启动器前端 + Tauri 可执行文件
+# 启动器前端 + Tauri 可执行文件
 cd launcher
 npm ci
 npm run build
 cargo build --release --manifest-path src-tauri/Cargo.toml
-# 产物：launcher/src-tauri/target/release/larp-launcher.exe
-#       （发布时重命名为 vdl-fsr-launcher.exe）
+# 输出：launcher/src-tauri/target/release/larp-launcher.exe
+#       （发布时命名为 vdl-fsr-launcher.exe）
 ```
 
 关键源码：
 
-- `crates/larp-gpu/src/xeunlock.rs` — `libxess_fg.dll 1.3.1.78` 内存多帧解锁（含 PE/字节校验与失败回滚）
-- `crates/larp-gpu/src/xepacing.rs` — XeFGPacing 调度与墙钟回退
-- `crates/larp-gpu/src/xefg.rs` — XeSS 帧生成与 2× / 3× / 4× / 关闭热切换
-- `launcher/src/` — 启动器界面与多语言
-- `scripts/verify-xess-rx7000.ps1` — 从日志验证 RX 7000 及更早系列 XeSS 换链是否生效
-- `scripts/test-xess-rx7000-sim.ps1` — 验证脚本自测
+- `crates/larp-gpu/src/xeunlock.rs`：`libxess_fg.dll 1.3.1.78` 校验后内存解锁
+- `crates/larp-gpu/src/xepacing.rs`：XeFGPacing 调度器与 QPC 墙钟回退
+- `crates/larp-gpu/src/xefg.rs`：XeSS 帧生成与运行中 2×/3×/4×/关闭切换
+- `launcher/src/`：Tauri 启动器界面与 13 种语言
+- `scripts/verify-xess-rx7000.ps1`：从日志校验 RX 7000 及更早系列的 XeSS 换链
+- `scripts/test-xess-rx7000-sim.ps1`：验证脚本的模拟自测
 
 ---
 
-## 常见问题
+## 协议与署名
 
-**免费吗？** 永久免费使用、传播和转发，禁止任何形式的付费售卖、付费群或付费下载。
+本项目使用 **GPL-3.0-or-later**，详见 [LICENSE](LICENSE)。
 
-**为什么 FSR 4 没有 3× / 4×？** 当前 FSR 4 帧生成上限为 2×；3×/4× 走 XeSS 路径，且要求 `libxess_fg.dll 1.3.1.78`。选择 FSR 4 时启动器会自动禁用 3×/4× 并回退 2×。
+这是 **hajiyang** 的下游迭代，基于以下工作：
 
-**XeSS 3× / 4× 日志显示 3× 但体感还是一倍？** 0.4.0 已加入 XeFGPacing 节拍控制。开启 3× 进游戏后查看 `logs\launcher.log` 中的 `XeFG pacing:` 统计。
+- [VODKA](https://github.com/skuza-oss/vodka) by skuza-oss 及其贡献者 —— 基础运行器
+- [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) by VGLALALA 及其贡献者 —— AMD 兼容性修复
+- larp / larp AMD 贡献者 —— 着色器与 AMD 变通方案
+- OptiScaler / AMD-NR 贡献者与 **Coldwood1026** —— XeFG 解锁研究与 XeFGPacing 思路
+- AMD FidelityFX 与 Intel XeSS SDK 及其作者
 
-**为什么切换帧生成技术需要重启？** FSR 4 和 XeSS 使用不同的交换链路径。XeSS 已开启时，2× / 3× / 4× / 关闭可以运行中热切换；FSR 4 与 XeSS 之间切换下次启动生效。
-
-**为什么默认是英文？** 启动器默认语言为英文，可在 设置 → 语言 中切换为简体中文、繁體中文或其他语言。
-
-**日志在哪里？** 启动器目录下 `logs\launcher.log`，以及游戏数据目录中的崩溃日志。
+本项目永久免费，禁止付费售卖；与游戏开发商/发行商及 AMD、Intel、NVIDIA 无隶属或背书关系。所有商标与 SDK 归其各自所有者。
 
 ---
 
-## 许可证与致谢
+## 反馈
 
-使用 **GPL-3.0-or-later** 许可证，详见 [LICENSE](LICENSE)。
-
-本项目由 **hajiyang** 下游迭代，基于：
-
-- [VODKA](https://github.com/skuza-oss/vodka)（skuza-oss 及贡献者）
-- [vodka-rdna](https://github.com/VGLALALA/vodka-rdna)（VGLALALA 及贡献者）
-- larp / larp AMD 贡献者
-- OptiScaler / AMD-NR 贡献者与 **Coldwood1026**（XeFG 解锁与 XeFGPacing 思路）
-- AMD FidelityFX、Intel XeSS SDK 及其各自作者
-
-本项目与 Rockstar Games、Take-Two、AMD、Intel、NVIDIA 无隶属或授权关系。
+- 提交问题：请带上显卡型号、驱动版本、启动器设置与 `logs\launcher.log` 相关片段。
+- 下载与更新：见 [最新 Release](../../releases/latest) 与 `SHA256SUMS.txt` 校验文件。

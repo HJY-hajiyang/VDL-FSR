@@ -9,7 +9,7 @@
 
 AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, and in-game performance overlays.
 
-> **Bring your own game copy.** This repository contains only source code, tools and documentation. It does **not** include game files, game assets, saves, caches, proprietary SDK binaries or anti-cheat bypasses. The project is independent of the game's developer/publisher and of AMD / Intel / Rockstar Games / Take-Two.
+> **Bring your own game copy.** This repository contains only source code, tools and documentation. It does **not** include game files, game assets, saves, caches, proprietary SDK binaries or anti-cheat bypasses. The project is independent of the game's developer/publisher and of AMD / Intel / NVIDIA.
 
 ---
 
@@ -48,10 +48,52 @@ Runtime DLLs are **not** bundled with the win64 archive. Install them online fro
 
 > **XeSS 3× / 4× requirement:** `xess\libxess_fg.dll` version **1.3.1.78** (Intel XeSS SDK 3.0.2). Other builds fail the compatibility check and automatically fall back to 2×. XeSS must be selected at startup to create the XeSS swap chain; after startup you can switch between Off / 2× / 3× / 4× live in F10.
 
+### Mode comparison
+
+| Mode | Output frames per real frame | Multi-frame unlock | Pacing | Live switch in F10 |
+| --- | --- | --- | --- | --- |
+| Native / Off | 1 | No | — | — |
+| XeSS 2× | 2 | No | Provider native 2× | Yes |
+| XeSS 3× | 3 | Yes | XeFGPacing | Yes |
+| XeSS 4× | 4 | Yes (up to 3 interpolated frames) | XeFGPacing | Yes |
+| FSR 4 frame generation | 2 max | — | — | — |
+
+### Measured performance (RX 9070, XeSS 4×)
+
+> Log samples from a local RX 9070 15.8 GiB run; **not a controlled benchmark**. Scene, graphics quality, driver and background load are not normalized; values only illustrate live multiplier and pacing counters.
+
+| Metric | Reading |
+| --- | --- |
+| Real frame interval | 25.6–26.1 ms (~38.3–39.0 fps) |
+| Per-generated-frame target | 6.41–6.53 ms/frame |
+| Output presentation | 38.2–38.8 presents/s; 152.8–155.3 pictures/s (~4×) |
+| Pacing gap | 12.9 ms avg / 6.2–6.4 ms min / 21.5–33.4 ms max |
+| Scheduler | 0 refused; 8.7–8.9 ms avg inside |
+| Longest Present gap (5 s windows) | 26.9–45.2 ms; 0 over 50 ms in typical windows |
+
+**Cross-multiplier log samples** (different runs, not a controlled FPS comparison):
+
+| Mode | Real presents/s | Output pictures/s | Output factor | Pacing |
+| --- | --- | --- | --- | --- |
+| XeSS 2× | 43.2 | 86.4 | 2.0× | Provider native |
+| XeSS 3× | 38.3 | 115.0 | 3.0× | XeFGPacing |
+| XeSS 4× | 38.5 | 154.1 | 4.0× | XeFGPacing |
+
 ### In-game keys
 
 - **F9** — cycle performance overlay (Off → simple → full)
 - **F10** — open settings menu (graphics, advanced, controls)
+
+---
+
+## Launcher
+
+- **Play**: GPU / VRAM detection, game folder, runtime and shader status, console profile, resolution, upscaler, frame generation, FPS cap, **Prepare shaders** and **Play**.
+- **Runtimes**: one-click install or offline import for Direct3D 12 Agility SDK, AMD FidelityFX, Intel XeSS 3.0.2 and SDL3, with SHA-256 verification.
+- **Saves**: current saves, manual backups, automatic backups before update/import, restore and import from another installation.
+- **Mods**: extra Mods folder for `.dll` / `.asi` mods.
+- **Logs**: in-app launcher and runtime log viewer.
+- **Settings**: English by default, 13 languages, remembered window state, UI scale, desktop shortcut, F9/F10 font size, PlayStation input / DualSense adaptive trigger / light bar options.
 
 ---
 
@@ -124,7 +166,7 @@ This is a downstream iteration by **hajiyang** built on the work of:
 - OptiScaler / AMD-NR contributors and **Coldwood1026** — XeFG unlock research and XeFGPacing approach
 - AMD FidelityFX and Intel XeSS SDKs and their respective authors
 
-Trademarks and SDKs belong to their respective owners. This project is not affiliated with or endorsed by Rockstar Games, Take-Two, AMD, Intel or NVIDIA.
+Trademarks and SDKs belong to their respective owners. This project is not affiliated with or endorsed by the game's developer/publisher, AMD, Intel or NVIDIA.
 
 ---
 
