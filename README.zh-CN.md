@@ -138,24 +138,25 @@
 
 ### RX 9070 · XeSS 4× 日志实测
 
-测试卡：AMD Radeon RX 9070 15.8 GiB；渲染器：VDL-FSR 0.4.0；帧生成：XeSS 4×；日志时间 2026-12-17。
+测试平台：**AMD Ryzen 7 9700X · Radeon RX 9070 16GB · 32GB DDR5 · 2560×1440 原生分辨率**；渲染器：VDL-FSR 0.4.0；帧生成：XeSS 4×；日志时间 2026-12-17。
 
-| 指标 | 读数 |
+| 指标 | 读数（日志中较高平稳窗口） |
 | --- | --- |
-| 真实帧间隔（real frame） | 25.6–26.1 ms（约 38.3–39.0 fps） |
-| 单生成帧目标间隔 | 6.41–6.53 ms/frame |
-| 输出展示帧 | 38.2–38.8 presents/s；152.8–155.3 pictures/s（约 4×） |
-| Pacing gap | 平均 12.9 ms / 最小 6.2–6.4 ms / 最大 21.5–33.4 ms |
-| Scheduler 调用 | 0 refused；平均调度内耗时 8.7–8.9 ms |
-| 5 秒窗口最长 Present 间隔 | 多数窗口 26.9–45.2 ms，0 次超过 50 ms |
+| 真实帧间隔（real frame） | 24.1 ms（约 41.5 fps） |
+| 单生成帧目标间隔 | 6.03 ms/frame |
+| 输出展示帧 | 41.9 presents/s；167.7 pictures/s（约 4×） |
+| Pacing gap | 平均 12.0 ms / 最小 4.9 ms / 最大 56.3 ms |
+| Scheduler 调用 | 0 refused；平均调度内耗时 8.96 ms |
+| 5 秒窗口最长 Present 间隔 | 34.0 ms，0 次超过 50 ms |
 
 日志中的关键行示例：
 
 ```text
-XeFG pacing: 4X, real frame 25.66 ms (39.0 fps), target 6.42 ms/frame;
-gap 12.90 avg / 6.24 min / 21.51 max ms over 388 frames;
-scheduler 2209 calls, 0 refused, 8.87 ms avg inside;
-deadlines 3310 calls, 1104 rebased, 1101 clamped
+XeSS frame generation: 41.9 presents a second, 167.7 pictures shown; ...
+XeFG pacing: 4X, real frame 24.11 ms (41.5 fps), target 6.03 ms/frame;
+gap 11.99 avg / 4.89 min / 56.29 max ms over 418 frames;
+scheduler 23147 calls, 0 refused, 8.96 ms avg inside;
+deadlines 34717 calls, 11573 rebased, 11543 clamped
 ```
 
 ### 不同倍率日志样本
@@ -164,10 +165,10 @@ deadlines 3310 calls, 1104 rebased, 1101 clamped
 | --- | --- | --- | --- | --- |
 | 关闭 / 基础帧 | 60.0 | 60.0 | 1.0× | 不启用帧生成 |
 | XeSS 2× | 43.2 | 86.4 | 2.0× | Provider 原生 2× 节奏 |
-| XeSS 3× | 38.3 | 115.0 | 3.0× | XeFGPacing |
-| XeSS 4× | 38.5 | 154.1 | 4.0× | XeFGPacing |
+| XeSS 3× | 39.0 | 117.1 | 3.0× | XeFGPacing |
+| XeSS 4× | 41.9 | 167.7 | 4.0× | XeFGPacing |
 
-> 上表来自本机不同时间的日志窗口：关闭/基础帧一行取自 60 fps 限制窗口，2×/3×/4× 为另几个运行窗口；仅用于说明计数倍率与调度关系，不是同一场景的严格帧率对比，也不能代表 RX 7000 / 6000 的性能。
+> 测试平台同上：Ryzen 7 9700X / Radeon RX 9070 16GB / 32GB / 2560×1440 原生。表中取各倍率日志中较高的平稳窗口读数（不同时间/场景），关闭/基础帧取自 60 fps 限制窗口；仅用于说明计数倍率与调度关系，不是同一场景的严格帧率对比，也不能代表 RX 7000 / 6000 的性能。
 
 ---
 

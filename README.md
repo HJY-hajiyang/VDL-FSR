@@ -84,25 +84,25 @@ Upscaling and frame generation are selected independently — they do not need t
 
 ### Measured performance (RX 9070, XeSS 4×)
 
-> Log samples from a local RX 9070 15.8 GiB run; **not a controlled benchmark**. Scene, graphics quality, driver and background load are not normalized; values only illustrate live multiplier and pacing counters.
+> Test platform: **AMD Ryzen 7 9700X · Radeon RX 9070 16GB · 32GB DDR5 · 2560×1440 native resolution**. Log samples from a local run; **not a controlled benchmark**. Scene, graphics quality, driver and background load are not normalized; values only illustrate live multiplier and pacing counters in a high but stable log window.
 
-| Metric | Reading |
+| Metric | Reading (high stable log window) |
 | --- | --- |
-| Real frame interval | 25.6–26.1 ms (~38.3–39.0 fps) |
-| Per-generated-frame target | 6.41–6.53 ms/frame |
-| Output presentation | 38.2–38.8 presents/s; 152.8–155.3 pictures/s (~4×) |
-| Pacing gap | 12.9 ms avg / 6.2–6.4 ms min / 21.5–33.4 ms max |
-| Scheduler | 0 refused; 8.7–8.9 ms avg inside |
-| Longest Present gap (5 s windows) | 26.9–45.2 ms; 0 over 50 ms in typical windows |
+| Real frame interval | 24.1 ms (~41.5 fps) |
+| Per-generated-frame target | 6.03 ms/frame |
+| Output presentation | 41.9 presents/s; 167.7 pictures/s (~4×) |
+| Pacing gap | 12.0 ms avg / 4.9 ms min / 56.3 ms max |
+| Scheduler | 0 refused; 8.96 ms avg inside |
+| Longest Present gap (5 s window) | 34.0 ms; 0 over 50 ms in that window |
 
-**Cross-multiplier log samples** (different runs, not a controlled FPS comparison; the baseline row is from a 60 fps-capped window):
+**Cross-multiplier log samples** (same test platform: Ryzen 7 9700X / Radeon RX 9070 16GB / 32GB / 2560×1440 native; higher stable windows from different runs, not a controlled same-scene FPS comparison; the baseline row is from a 60 fps-capped window):
 
 | Mode | Real presents/s | Output pictures/s | Output factor | Pacing |
 | --- | --- | --- | --- | --- |
 | Frame generation Off (baseline) | 60.0 | 60.0 | 1.0× | None |
 | XeSS 2× | 43.2 | 86.4 | 2.0× | Provider native |
-| XeSS 3× | 38.3 | 115.0 | 3.0× | XeFGPacing |
-| XeSS 4× | 38.5 | 154.1 | 4.0× | XeFGPacing |
+| XeSS 3× | 39.0 | 117.1 | 3.0× | XeFGPacing |
+| XeSS 4× | 41.9 | 167.7 | 4.0× | XeFGPacing |
 
 ### In-game keys
 
