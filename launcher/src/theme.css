@@ -1,0 +1,41 @@
+/* VDL-FSR launcher — AMD Software inspired flat dark graphite + Radeon red. */
+
+:root {
+  color-scheme: dark;
+  --bg: #0e0f11;
+  --bg-elevated: #141619;
+  --surface: #181a1d;
+  --surface-hover: #22252a;
+  --border: #2a2d32;
+  --border-strong: #373b42;
+  --fg: #f3f4f6;
+  --fg-muted: #a7acb5;
+  --fg-subtle: #747a84;
+  --accent: #e11b2d;
+  --accent-hi: #ff3341;
+  --accent-fg: #ffffff;
+  --accent-soft: rgba(225, 27, 45, 0.14);
+  --ok: #3dd27a;
+  --warn: #e2a52d;
+  --danger: #ff5c5c;
+  --radius-xl: 4px;
+  --radius-lg: 3px;
+  --radius-md: 3px;
+  --radius-sm: 2px;
+  --cut: 0px;
+  /* Frosted glass: translucent graphite panes over the ambient backdrop. */
+  --glass-bg: rgba(19, 21, 25, 0.56);
+  --glass-bg-strong: rgba(18, 20, 24, 0.68);
+  --glass-bg-soft: rgba(22, 24, 29, 0.42);
+  --glass-bg-deep: rgba(9, 10, 12, 0.52);
+  --glass-border: rgba(255, 255, 255, 0.15);
+  --glass-border-soft: rgba(255, 255, 255, 0.09);
+  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --glass-blur: blur(22px) saturate(1.35) brightness(1.06);
+  --glass-blur-strong: blur(28px) saturate(1.4) brightness(1.08);
+  --glass-blur-soft: blur(14px) saturate(1.25) brightness(1.04);
+  --glass-shadow: 0 18px 46px rgba(0, 0, 0, 0.38), var(--glass-highlight);
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft JhengHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "JetBrains Mono", Consolas, "Microsoft YaHei UI", monospace;
+}

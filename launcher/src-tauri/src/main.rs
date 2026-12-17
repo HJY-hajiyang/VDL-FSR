@@ -1,0 +1,530 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod bindings;
+mod config;
+mod cpu;
+mod diagnostics;
+mod first_run;
+mod hardware;
+mod instance;
+mod lifecycle;
+mod mods;
+mod pcsetup;
+mod platform;
+mod process;
+mod quick_play;
+mod runtimes;
+mod save_import;
+mod settings;
+mod shortcut;
+mod window_state;
+
+#[cfg(test)]
+mod tests_contract;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, MutexGuard},
+};
+
+use anyhow::{Context, Result, ensure};
+use config::{Config, LaunchOptions, validate_path};
+use serde::Serialize;
+use settings::Values;
+use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
+
+#[derive(Clone)]
+struct Launcher {
+    base: PathBuf,
+    operations: Arc<Mutex<()>>,
+    settings_io: Arc<Mutex<()>>,
+    session: Arc<Mutex<quick_play::Session>>,
+    runner: process::Runner,
+}
+
+impl Launcher {
+    fn new(base: PathBuf) -> Self {
+        Self {
+            base,
+            operations: Arc::default(),
+            settings_io: Arc::default(),
+            session: Arc::default(),
+            runner: process::Runner::default(),
+        }
+    }
+}
+
+type Reply<T> = std::result::Result<T, String>;
+
+fn reply<T>(result: Result<T>) -> Reply<T> {
+    result.map_err(|error| format!("{error:#}"))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Bootstrap {
+    platform: platform::Capabilities,
+    app_version: String,
+    system_language: Option<String>,
+    config: Config,
+    config_path: PathBuf,
+    default_launch: LaunchOptions,
+    definitions: Vec<settings::Definition>,
+    notice: Option<String>,
+    startup_status: Option<serde_json::Value>,
+}
+
+#[tauri::command]
+async fn bootstrap(state: State<'_, Launcher>) -> Reply<Bootstrap> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || load_bootstrap(&state))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn load_bootstrap(state: &Launcher) -> Reply<Bootstrap> {
+    let _settings = settings_write(&state.settings_io)?;
+    let config_path = state.base.join("launcher-config.json");
+    let (config, notice) = match Config::load(&state.base) {
+        Ok(config) => (config, None),
+        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+    };
+    Ok(Bootstrap {
+        platform: platform::capabilities(&state.base, &config),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        system_language: config::system_language(),
+        config,
+        config_path,
+        default_launch: LaunchOptions::default(),
+        definitions: settings::definitions(),
+        notice,
+        startup_status: state.session.lock().unwrap().take_status(),
+    })
+}
+
+#[tauri::command]
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect).await.map_err(|e|e.to_string())
+}
+
+#[tauri::command]
+fn check_path(key: String, path: PathBuf) -> Reply<()> {
+    reply(platform::check_path(&key, &path))
+}
+
+// The mutex serializes settings, config and save transactions.
+fn settings_write(io: &Mutex<()>) -> Reply<MutexGuard<'_, ()>> {
+    Ok(io.lock().unwrap())
+}
+
+fn begin_operation<'a>(
+    state: &'a Launcher,
+    busy: &str,
+) -> Reply<(MutexGuard<'a, ()>, MutexGuard<'a, ()>)> {
+    let operation = state.operations.try_lock().map_err(|_| busy.to_owned())?;
+    let settings = settings_write(&state.settings_io)?;
+    Ok((operation, settings))
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_install_keeps_operations_exclusive_and_settings_available() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let exe = state.base.join("vodka.exe");
+    fs::write(&exe, b"fixture").unwrap();
+    runtime_operation(&state, &exe, |_| {
+        // Settings stay writable during runtime installation; only operations exclude each other.
+        assert!(state.settings_io.try_lock().is_ok());
+        assert!(state.operations.try_lock().is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert!(settings_write(&state.settings_io).is_ok());
+    assert!(change_mod(&state, || Ok(())).is_ok());
+}
+
+#[tauri::command]
+fn save_config(
+    state: State<'_, Launcher>,
+    memory: State<'_, window_state::Memory>,
+    config: Config,
+) -> Reply<()> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
+    memory.set_enabled(config.remember_window_state);
+    Ok(())
+}
+
+#[tauri::command]
+fn load_settings(state: State<'_, Launcher>, data_dir: PathBuf) -> Reply<Values> {
+    let _lock = state.settings_io.lock().unwrap();
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::load(&dir)))
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values) -> Reply<Values> {
+    let _lock = settings_write(&state.settings_io)?;
+    reply(config::data_dir(&data_dir).and_then(|dir| settings::save(&dir, &changes)))
+}
+
+#[tauri::command]
+async fn start_process(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    config: Config,
+    kind: process::Kind,
+    changes: Values,
+) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || launch_process(app, &state, Some(config), kind, changes))
+        .await.map_err(|e| e.to_string())?
+}
+
+fn launch_process(
+    app: AppHandle,
+    state: &Launcher,
+    config: Option<Config>,
+    kind: process::Kind,
+    changes: Values,
+) -> Reply<()> {
+    guarded_start(state, config, |config| {
+        reply(state.runner.start(app, &state.base, config, kind, changes))
+    })
+}
+
+fn guarded_start(
+    state: &Launcher,
+    config: Option<Config>,
+    start: impl FnOnce(Config) -> Reply<()>,
+) -> Reply<()> {
+    let (_operation, _settings) =
+        begin_operation(state, "Another installation or update is already in progress")?;
+    if state.runner.busy() {
+        return Err("An operation is already running".into());
+    }
+    // Only the owner may load (and potentially migrate) saved settings. Hold
+    // the same guards for that read and the entire Play preflight.
+    let config = match config {
+        Some(config) => config,
+        None => reply(Config::load(&state.base))?,
+    };
+    start(config)
+}
+
+#[tauri::command]
+fn stop_process(state: State<'_, Launcher>) -> Reply<()> {
+    reply(state.runner.stop())
+}
+
+#[tauri::command]
+async fn runtime_status(larp_exe: PathBuf) -> Reply<Vec<runtimes::Status>> {
+    async_runtime::spawn_blocking(move || {
+        let root = platform::validate_runtime(&larp_exe).and_then(|_| process::runtime_dir(&larp_exe)).ok();
+        runtimes::list(root.as_deref())
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+fn runtime_operation(
+    state: &Launcher,
+    exe: &Path,
+    action: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Vec<runtimes::Status>> {
+    let (_operation, settings) = begin_operation(state, "An installation is already in progress")
+        .map_err(anyhow::Error::msg)?;
+    drop(settings);
+    ensure!(
+        !state.runner.busy(),
+        "Stop the current LARP operation before installing runtimes"
+    );
+    let root = process::runtime_dir(exe)?;
+    let _installation = instance::lock_install(&root)?;
+    action(&root)?;
+    Ok(runtimes::list(Some(&root)))
+}
+
+#[tauri::command]
+async fn install_runtimes(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    id: Option<String>,
+) -> Reply<Vec<runtimes::Status>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
+            runtimes::install(&app, root, id.as_deref())
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn import_runtime(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    larp_exe: PathBuf,
+    id: String,
+    files: Vec<PathBuf>,
+) -> Reply<Vec<runtimes::Status>> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(runtime_operation(&state, &larp_exe, |root| {
+            platform::validate_runtime(&larp_exe)?;
+            runtimes::import(&app, root, &id, &files)
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn find_saves(data_dir: PathBuf, extra: Option<PathBuf>) -> Vec<pcsetup::SaveSource> {
+    pcsetup::find_saves(&data_dir, extra.as_deref())
+}
+
+#[tauri::command]
+fn list_mods(config: Config) -> mods::ModList {
+    mods::list(&config)
+}
+
+// Serialize changes with Play, shader preparation, save imports and updates.
+fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<T> {
+    let (_operation, _settings) =
+        begin_operation(state, "Another launcher operation is in progress")?;
+    if state.runner.busy() {
+        return Err("Stop the current operation before changing mods.".into());
+    }
+    reply(change())
+}
+
+#[tauri::command]
+fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
+    reply(mods::validate_extra_dir(&config, &path))
+}
+
+#[tauri::command]
+fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
+    change_mod(&state, || mods::set_enabled(&config, &path, enabled))
+}
+
+#[tauri::command]
+fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
+    change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+}
+
+#[tauri::command]
+fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
+    change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+}
+
+#[tauri::command]
+fn open_mods_folder(state: State<'_, Launcher>, config: Config, kind: String) -> Reply<()> {
+    let dir = {
+        let _settings = settings_write(&state.settings_io)?;
+        reply(mods::open_target(&config, &kind))? // May create the folder.
+    };
+    reply(open_directory(&dir))
+}
+
+fn open_directory(path: &Path) -> Result<()> {
+    platform::open(path.as_os_str())
+}
+
+#[tauri::command]
+fn open_logs(state: State<'_, Launcher>) -> Reply<()> {
+    let logs = state.base.join("logs");
+    if !logs.is_dir() {
+        let _settings = settings_write(&state.settings_io)?;
+        reply(fs::create_dir_all(&logs).context("Creating the logs folder"))?;
+    }
+    reply(open_directory(&logs))
+}
+
+/// Opens an upstream project page (the credit buttons) in the player's browser.
+#[tauri::command]
+fn open_url(url: String) -> Reply<()> {
+    reply(open_web_page(&url))
+}
+
+#[cfg(windows)]
+fn open_web_page(url: &str) -> Result<()> {
+    ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "Only http(s) links can be opened"
+    );
+    std::process::Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .context("Opening the browser")?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn open_web_page(url: &str) -> Result<()> {
+    ensure!(
+        url.starts_with("https://") || url.starts_with("http://"),
+        "Only http(s) links can be opened"
+    );
+    std::process::Command::new("xdg-open").arg(url).spawn().context("Opening the browser")?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_cache(path: PathBuf) -> Reply<()> {
+    reply((|| {
+        validate_path("cacheDir", &path)?;
+        ensure!(path.is_dir(), "The cache folder does not exist yet. Prepare shaders first.");
+        open_directory(&path)
+    })())
+}
+
+#[test]
+fn open_cache_rejects_missing_or_relative_paths_without_creating_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    assert!(open_cache(missing.clone()).is_err());
+    assert!(!missing.exists());
+    assert!(open_cache(PathBuf::from(".")).is_err());
+}
+
+/// The build's identity (`build.rs`), kept in the executable as
+/// `VODKA-BUILD-ID:<id>;` for scripts/build-release.ps1 to check.
+#[used]
+static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+
+fn startup_failure(app: &AppHandle, error: anyhow::Error) {
+    let message = format!("{error:#}");
+    eprintln!("{message}");
+    platform::startup_error(app, message);
+}
+
+fn setup_launcher(app: &AppHandle) -> Result<()> {
+    let base = platform::base_dir(&shortcut::launcher_path(app)?, || Ok(app.path().app_config_dir()?))?;
+    app.manage(Launcher::new(base));
+    instance::enter(app)?;
+    let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
+    quick_play::start(app, play)
+}
+
+fn main() {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if platform::lease::monitor_requested() {
+        platform::lease::monitor().expect("Monitoring the runner lease");
+        return;
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    if let Err(error) = platform::check_desktop() {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+    // Keep the release identity in stripped ELF binaries under linker GC.
+    #[cfg(target_os = "linux")]
+    std::hint::black_box(concat!(
+        "VODKA-SOURCE:", env!("VODKA_SOURCE_COMMIT"), ":", env!("CARGO_PKG_VERSION"), ";"
+    ));
+    std::hint::black_box(BUILD_ID);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            if let Err(error) = setup_launcher(app.handle()) {
+                startup_failure(app.handle(), error);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && (window.state::<Launcher>().runner.busy() || !lifecycle::begin_close())
+            {
+                api.prevent_close();
+            }
+            window_state::event(window, event);
+        })
+        .invoke_handler(tauri::generate_handler![
+            bootstrap,
+            hardware_info,
+            check_path,
+            first_run::inspect_game_dir,
+            save_config,
+            shortcut::create_desktop_shortcut,
+            shortcut::remove_desktop_shortcut,
+            load_settings,
+            save_settings,
+            start_process,
+            stop_process,
+            diagnostics::build_diagnostics,
+            runtime_status,
+            runtimes::open_runtime_folder,
+            install_runtimes,
+            import_runtime,
+            open_logs,
+            open_cache,
+            open_url,
+            list_mods,
+            check_mods_dir,
+            toggle_mod,
+            open_mods_folder,
+            toggle_vise,
+            toggle_vise_item,
+            find_saves,
+            save_import::commands::import_saves,
+            save_import::commands::current_saves,
+            save_import::commands::list_save_backups,
+            save_import::commands::backup_saves,
+            save_import::commands::restore_saves,
+            save_import::commands::preview_save_import,
+            save_import::commands::import_save_slots,
+            save_import::commands::open_saves_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("LARP Launcher failed to start");
+}
+
+// Preserve existing installations without selecting a developer-specific drive
+// on a new player's PC just because a folder happens to exist there.
+#[cfg(any(windows, test))]
+fn use_legacy_directory(dir: &Path, debug: bool) -> bool {
+    dir.join("launcher-config.json").is_file() || (debug && dir.parent().is_some_and(Path::is_dir))
+}
+
+#[test]
+fn release_only_reuses_an_existing_legacy_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = tmp.path().join("larp-launcher");
+    assert!(use_legacy_directory(&old, true));
+    assert!(!use_legacy_directory(&old, false));
+    fs::create_dir(&old).unwrap();
+    assert!(!use_legacy_directory(&old, false));
+    fs::write(old.join("launcher-config.json"), b"{}").unwrap();
+    assert!(use_legacy_directory(&old, false));
+}
+
+fn portable_directory(dir: &Path) -> bool {
+    dir.join("launcher-config.json").is_file()
+        || dir.join("vdl-fsr-portable.txt").is_file()
+        || dir.join("vodka-portable.txt").is_file()
+}
+
+#[test]
+fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    assert!(!portable_directory(dir));
+    let marker = dir.join("vdl-fsr-portable.txt");
+    fs::write(&marker, b"").unwrap();
+    assert!(portable_directory(dir));
+    assert!(!dir.join("launcher-config.json").exists());
+    fs::remove_file(&marker).unwrap();
+    fs::write(dir.join("vodka-portable.txt"), b"").unwrap();
+    assert!(portable_directory(dir));
+    fs::remove_file(dir.join("vodka-portable.txt")).unwrap();
+    fs::create_dir(&marker).unwrap();
+    assert!(!portable_directory(dir));
+    fs::write(dir.join("launcher-config.json"), b"{}").unwrap();
+    assert!(portable_directory(dir));
+}

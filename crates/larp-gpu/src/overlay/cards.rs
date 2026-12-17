@@ -1,0 +1,730 @@
+//! The frosted-glass panels: the F9 performance card (simple and full) and
+//! the F10 settings console. Drawn on a [`Canvas`] with straight alpha; the
+//! present blurs the game behind their translucent pixels and composites
+//! their opaque text and bars over it.
+
+use super::canvas::{op, rgba, Canvas, Rgba};
+use super::{Look, MenuRow, MenuView, PerfCard, Picture, ProgressCard, Tone};
+
+const TEXT: [u8; 3] = [0xf3, 0xf4, 0xf6];
+const BODY: [u8; 3] = [0xc9, 0xcd, 0xd3];
+const MUTED: [u8; 3] = [0xa7, 0xac, 0xb5];
+const DIM: [u8; 3] = [0x74, 0x7a, 0x84];
+const RED: [u8; 3] = [0xe1, 0x1b, 0x2d];
+const RED_HI: [u8; 3] = [0xff, 0x33, 0x41];
+const GREEN: [u8; 3] = [0x3d, 0xd2, 0x7a];
+const AMBER: [u8; 3] = [0xe2, 0xa5, 0x2d];
+const BG: [u8; 3] = [0x0e, 0x0f, 0x11];
+const WHITE: [u8; 3] = [0xff, 0xff, 0xff];
+
+const PERF_SIMPLE_W: f32 = 372.0;
+const PERF_SIMPLE_H: f32 = 116.0;
+const PERF_FULL_W: f32 = 448.0;
+
+/// The frosted card background: a dark translucent gradient, a thin light
+/// border, a soft top highlight and (for the performance card) the red bar
+/// down its left edge.
+fn glass_card(c: &mut Canvas, w: f32, h: f32, radius: f32, red_bar: bool) {
+    c.round_rect_vgrad(0.0, 0.0, w, h, radius, rgba(BG, 0.58), rgba(BG, 0.52));
+    c.round_rect(radius + 1.0, 1.0, w - radius - 1.0, 1.8, 0.4, rgba(WHITE, 0.07));
+    c.stroke_round_rect(0.5, 0.5, w - 0.5, h - 0.5, radius, 1.0, rgba(WHITE, 0.17));
+    if red_bar {
+        c.round_rect(0.0, 0.0, 3.0, h, 1.5, op(RED));
+    }
+}
+
+/// The performance card's logical size before scaling.
+pub(crate) fn perf_logical_size(card: &PerfCard) -> (u32, u32) {
+    if card.full {
+        (PERF_FULL_W as u32, full_layout(card).height.ceil() as u32)
+    } else {
+        (PERF_SIMPLE_W as u32, PERF_SIMPLE_H as u32)
+    }
+}
+
+/// Draws the F9 card at `look`'s scale.
+pub(crate) fn raster_perf(card: &PerfCard, look: Look) -> Picture {
+    if card.full {
+        perf_full(card, look)
+    } else {
+        perf_simple(card, look)
+    }
+}
+
+fn perf_simple(card: &PerfCard, look: Look) -> Picture {
+    let mut c = Canvas::new(PERF_SIMPLE_W, PERF_SIMPLE_H, look.scale);
+    glass_card(&mut c, PERF_SIMPLE_W, PERF_SIMPLE_H, 4.0, true);
+    // Micro header: brand and mode at the left, version at the right.
+    let x = c.text(18.0, 8.0, "VDL-FSR", op(TEXT), 0) + 2.0;
+    c.text(x, 8.0, crate::ui_lang::t("· 性能监控", "· Performance"), rgba(MUTED, 0.95), 0);
+    c.text_right(PERF_SIMPLE_W - 14.0, 9.0, &card.version, op(DIM), 0, 190.0);
+    // Headline: the rate large, the generated rate in brackets, "FPS", and
+    // the frame time on the right with its caption below.
+    let fps = card.fps.as_deref().unwrap_or("-");
+    let fps_end = c.text(18.0, 29.0, fps, op(TEXT), 5);
+    let mut x = fps_end + 4.0;
+    if let Some(generated) = &card.generated {
+        let end = c.text(x, 43.0, generated, op(GREEN), 3);
+        x = end + 5.0;
+    }
+    c.text(x, 45.0, "FPS", rgba(MUTED, 0.95), 0);
+    let ms = card.frame_ms.as_deref().unwrap_or("-");
+    c.text_right(PERF_SIMPLE_W - 14.0, 30.0, ms, op(TEXT), 3, 210.0);
+    c.text_right(
+        PERF_SIMPLE_W - 14.0,
+        52.0,
+        crate::ui_lang::t("帧时间", "frame time"),
+        op(DIM),
+        2,
+        260.0,
+    );
+    c.rect(18.0, 75.0, PERF_SIMPLE_W - 14.0, 76.0, rgba(WHITE, 0.10));
+    // Bottom row: the 1% low.
+    let low = card.lows.first();
+    let dot = low.map_or(DIM, |l| l.dot);
+    c.circle(22.0, 94.0, 2.1, op(dot));
+    let label = low.map_or_else(
+        || crate::ui_lang::t("1% 低帧", "1% low").to_string(),
+        |l| l.label.clone(),
+    );
+    c.text(30.0, 85.0, &label, op(MUTED), 0);
+    let value = low.map_or("-", |l| l.value.as_str());
+    let colour = if value == "-" { DIM } else { TEXT };
+    c.text_right(PERF_SIMPLE_W - 14.0, 85.0, value, op(colour), 0, 150.0);
+    c.into_picture()
+}
+
+const PROGRESS_W: f32 = 520.0;
+
+/// The compilation banner's logical size before scaling.
+pub(crate) fn progress_logical_size(card: &ProgressCard) -> (u32, u32) {
+    (PROGRESS_W as u32, if card.pressure.is_some() { 82 } else { 56 })
+}
+
+/// Draws the frosted pipeline-compilation banner at `look`'s scale.
+pub(crate) fn raster_progress(card: &ProgressCard, look: Look) -> Picture {
+    let (w, h) = progress_logical_size(card);
+    let mut c = Canvas::new(w as f32, h as f32, look.scale);
+    glass_card(&mut c, w as f32, h as f32, 4.0, true);
+    // Header: logo, title, version and the count at the right.
+    c.round_rect_vgrad(20.0, 11.0, 38.0, 29.0, 4.0, op(RED), op(RED_HI));
+    c.text(22.0, 10.0, ">", op(WHITE), 0);
+    c.rect(28.0, 23.0, 34.0, 25.0, op(WHITE));
+    let x = c.text(44.0, 12.0, &card.title, op(TEXT), 0) + 4.0;
+    c.text(x, 13.0, &format!("· {}", card.version), op(DIM), 0);
+    c.text_right(w as f32 - 16.0, 10.0, &card.count, op(TEXT), 3, 300.0);
+    // Progress bar, red gradient on a dim track.
+    let (bx0, bx1) = (20.0, w as f32 - 20.0);
+    let (by0, by1) = (38.0, 43.0);
+    c.round_rect(bx0, by0, bx1, by1, 2.5, rgba(WHITE, 0.10));
+    let frac = card.progress.clamp(0.0, 1.0);
+    if frac > 0.0 {
+        let end = (bx0 + frac * (bx1 - bx0)).clamp(bx0 + 4.0, bx1);
+        c.round_rect_hgrad(bx0, by0, end, by1, 2.5, op(RED), op(RED_HI));
+    }
+    // Memory-pressure note.
+    if let Some(note) = &card.pressure {
+        c.circle(24.0, 59.0, 2.1, op(AMBER));
+        c.text_clipped(32.0, 50.0, note, op(AMBER), 0, w as f32 - 16.0);
+    }
+    c.into_picture()
+}
+
+/// Where the full card's sections sit, shared by its size and its drawing.
+struct FullLayout {
+    render_y: f32,
+    graph_y: f32,
+    lows_y: f32,
+    device_head: f32,
+    device_y0: f32,
+    memory_head: f32,
+    process_y: f32,
+    vram_y: f32,
+    budget_y: f32,
+    pools_y0: f32,
+    shared_y: f32,
+    build_head: f32,
+    build_y0: f32,
+    height: f32,
+}
+
+const FULL_HEADLINE_Y: f32 = 40.0;
+const FULL_GRAPH_H: f32 = 82.0;
+const FULL_LOWS_H: f32 = 52.0;
+const FULL_ROW_H: f32 = 20.0;
+const FULL_POOL_H: f32 = 19.0;
+
+fn full_layout(card: &PerfCard) -> FullLayout {
+    let graph_y = 132.0;
+    let lows_y = graph_y + FULL_GRAPH_H + 6.0;
+    let device_head = lows_y + FULL_LOWS_H + 14.0;
+    let device_y0 = device_head + 22.0;
+    let device_bottom = device_y0 + card.device.len() as f32 * FULL_ROW_H;
+    let memory_head = device_bottom + 6.0;
+    let mut y = memory_head + 22.0;
+    let process_y = y;
+    y += FULL_ROW_H;
+    let vram_y = y;
+    if card.vram.is_some() {
+        y += 44.0;
+    }
+    let budget_y = y;
+    if card.budget.is_some() {
+        y += FULL_ROW_H;
+    }
+    let pools_y0 = y;
+    y += card.pools.len() as f32 * FULL_POOL_H;
+    let shared_y = y;
+    if card.shared.is_some() {
+        y += FULL_ROW_H;
+    }
+    let build_head = y + 6.0;
+    let build_y0 = build_head + 22.0;
+    let height = build_y0 + card.build.len() as f32 * FULL_ROW_H + 12.0;
+    FullLayout {
+        render_y: 110.0,
+        graph_y,
+        lows_y,
+        device_head,
+        device_y0,
+        memory_head,
+        process_y,
+        vram_y,
+        budget_y,
+        pools_y0,
+        shared_y,
+        build_head,
+        build_y0,
+        height,
+    }
+}
+
+fn perf_full(card: &PerfCard, look: Look) -> Picture {
+    let layout = full_layout(card);
+    let mut c = Canvas::new(PERF_FULL_W, layout.height, look.scale);
+    let w = PERF_FULL_W;
+    glass_card(&mut c, w, layout.height, 4.0, true);
+    // Header: logo, brand, the full-mode badge and the version.
+    c.round_rect_vgrad(20.0, 12.0, 38.0, 30.0, 4.0, op(RED), op(RED_HI));
+    c.text(22.0, 11.0, ">", op(WHITE), 0);
+    c.rect(28.0, 24.0, 34.0, 26.0, op(WHITE));
+    let x = c.text(44.0, 13.0, "VDL-FSR", op(TEXT), 0) + 2.0;
+    c.text(x, 13.0, crate::ui_lang::t("· 性能监控", "· Performance"), op(MUTED), 0);
+    let version_w = Canvas::text_width(&card.version, 0);
+    c.text_right(w - 16.0, 13.0, &card.version, op(DIM), 0, 300.0);
+    let badge = crate::ui_lang::t("完整模式", "Full mode");
+    let bw = Canvas::text_width(badge, 0) + 14.0;
+    let bx = w - 16.0 - version_w - 8.0 - bw;
+    c.round_rect(bx, 11.0, bx + bw, 31.0, 3.0, rgba(RED, 0.16));
+    c.stroke_round_rect(bx, 11.0, bx + bw, 31.0, 3.0, 1.0, rgba(RED, 0.55));
+    c.text(bx + 7.0, 12.0, badge, op(RED_HI), 0);
+    // Headline card.
+    let hy = FULL_HEADLINE_Y;
+    let hx1 = w - 12.0;
+    c.round_rect(12.0, hy, hx1, hy + 64.0, 5.0, rgba([0, 0, 0], 0.28));
+    c.stroke_round_rect(12.0, hy, hx1, hy + 64.0, 5.0, 1.0, rgba(WHITE, 0.07));
+    let fps = card.fps.as_deref().unwrap_or("-");
+    let fps_end = c.text(24.0, hy + 6.0, fps, op(TEXT), 5);
+    let mut x = fps_end + 4.0;
+    if let Some(generated) = &card.generated {
+        let end = c.text(x, hy + 22.0, generated, op(GREEN), 3);
+        x = end + 6.0;
+    }
+    c.text(x, hy + 24.0, "FPS", op(MUTED), 0);
+    let ms = card.frame_ms.as_deref().unwrap_or("-");
+    c.text_right(hx1 - 8.0, hy + 12.0, ms, op(TEXT), 3, 260.0);
+    c.text_right(
+        hx1 - 8.0,
+        hy + 38.0,
+        crate::ui_lang::t("帧时间", "frame time"),
+        op(DIM),
+        2,
+        340.0,
+    );
+    // Render resolution.
+    if let Some((label, value)) = &card.render {
+        c.text(20.0, layout.render_y, label, op(MUTED), 0);
+        c.text_right(w - 18.0, layout.render_y, value, op(TEXT), 0, 200.0);
+    }
+    // Frame-time graph.
+    let gy = layout.graph_y;
+    c.round_rect(12.0, gy, hx1, gy + FULL_GRAPH_H, 5.0, rgba([0, 0, 0], 0.30));
+    c.stroke_round_rect(12.0, gy, hx1, gy + FULL_GRAPH_H, 5.0, 1.0, rgba(WHITE, 0.07));
+    let (px0, px1) = (18.0, w - 18.0);
+    let (py0, py1) = (gy + 6.0, gy + FULL_GRAPH_H - 6.0);
+    let ph = py1 - py0;
+    let pw = px1 - px0;
+    for f in [0.25f32, 0.5, 0.75] {
+        let y = (py0 + ph * f).round();
+        c.rect(px0, y, px1, y + 1.0, rgba(WHITE, 0.045));
+    }
+    for i in 1..8 {
+        let x = (px0 + pw * i as f32 / 8.0).round();
+        c.rect(x, py0, x + 1.0, py1, rgba(WHITE, 0.03));
+    }
+    let bars = &card.graph;
+    if !bars.is_empty() {
+        let n = bars.len() as f32;
+        let slot = pw / n;
+        let bar_w = (slot * 0.62).max(1.0);
+        let inset = ((slot - bar_w) * 0.5).max(0.0);
+        for (i, &(tall, colour)) in bars.iter().enumerate() {
+            let x = px0 + i as f32 * slot + inset;
+            let bh = (f32::from(tall) / 255.0 * (ph - 2.0)).max(1.0);
+            let y0 = py1 - bh;
+            let top = super::blend(colour, WHITE, 0.28);
+            let bottom = colour;
+            c.rect_vgrad(x, y0, x + bar_w, py1, op(top), op(bottom));
+        }
+    }
+    // Low-frame statistics: three columns in one card.
+    let ly = layout.lows_y;
+    c.round_rect(12.0, ly, hx1, ly + FULL_LOWS_H, 5.0, rgba([0, 0, 0], 0.28));
+    c.stroke_round_rect(12.0, ly, hx1, ly + FULL_LOWS_H, 5.0, 1.0, rgba(WHITE, 0.07));
+    let (lx0, lx1) = (22.0, w - 22.0);
+    let col_w = (lx1 - lx0) / 3.0;
+    for i in 1..3 {
+        let x = lx0 + col_w * i as f32;
+        c.rect(x, ly + 12.0, x + 1.0, ly + FULL_LOWS_H - 12.0, rgba(WHITE, 0.055));
+    }
+    for (i, low) in card.lows.iter().take(3).enumerate() {
+        let cx = lx0 + col_w * i as f32 + 4.0;
+        c.circle(cx + 2.0, ly + 17.0, 2.1, op(low.dot));
+        c.text(cx + 9.0, ly + 8.0, &low.label, op(MUTED), 0);
+        let colour = if low.value == "-" { DIM } else { TEXT };
+        c.text_clipped(cx, ly + 28.0, &low.value, op(colour), 2, cx + col_w - 4.0);
+    }
+    // Divider.
+    let dy = layout.device_head - 8.0;
+    c.rect(20.0, dy, w - 16.0, dy + 1.0, rgba(WHITE, 0.10));
+    // Device section.
+    section_head(&mut c, 20.0, layout.device_head, crate::ui_lang::t("设备", "Device"));
+    for (i, row) in card.device.iter().enumerate() {
+        let y = layout.device_y0 + i as f32 * FULL_ROW_H;
+        c.text(20.0, y + 2.0, &row.label, op(MUTED), 0);
+        if let Some((frac, colour)) = row.bar {
+            let (tx0, tx1) = (74.0, w - 172.0);
+            let (ty0, ty1) = (y + 8.5, y + 13.5);
+            c.round_rect(tx0, ty0, tx1, ty1, 2.5, rgba(WHITE, 0.10));
+            let fill = (frac.clamp(0.0, 1.0) * (tx1 - tx0)).max(0.0);
+            if fill > 0.0 {
+                let end = if fill < 4.0 { tx0 + 4.0 } else { tx0 + fill };
+                c.round_rect_hgrad(tx0, ty0, end, ty1, 2.5, op(colour), op(super::blend(colour, WHITE, 0.20)));
+            }
+        }
+        let colour = if row.amber { AMBER } else { TEXT };
+        c.text_right(w - 16.0, y + 2.0, &row.value, op(colour), 0, 190.0);
+    }
+    // Memory section.
+    section_head(&mut c, 20.0, layout.memory_head, crate::ui_lang::t("内存与显存", "Memory"));
+    if let Some(process) = &card.process {
+        let y = layout.process_y;
+        c.text(20.0, y + 2.0, crate::ui_lang::t("进程占用", "Process"), op(MUTED), 0);
+        c.text_right(w - 16.0, y + 2.0, process, op(TEXT), 0, 220.0);
+    }
+    if let Some(vram) = &card.vram {
+        let y = layout.vram_y;
+        c.text(20.0, y + 1.0, crate::ui_lang::t("显存", "VRAM"), op(MUTED), 0);
+        c.text_right(w - 16.0, y + 1.0, &vram.usage, op(TEXT), 0, 200.0);
+        let (tx0, tx1) = (20.0, w - 20.0);
+        let (ty0, ty1) = (y + 20.0, y + 25.0);
+        c.round_rect(tx0, ty0, tx1, ty1, 2.5, rgba(WHITE, 0.10));
+        let frac = vram.percent.clamp(0.0, 1.0);
+        let colour = if vram.over { AMBER } else { RED };
+        if frac > 0.0 {
+            let end = (tx0 + frac * (tx1 - tx0)).max(tx0 + 4.0);
+            c.round_rect_hgrad(tx0, ty0, end, ty1, 2.5, op(colour), op(super::blend(colour, WHITE, 0.22)));
+        }
+        c.text(20.0, y + 29.0, &vram.used_label, op(DIM), 2);
+        c.text_right(w - 16.0, y + 29.0, &vram.target_label, op(DIM), 2, 200.0);
+    }
+    if let Some(budget) = &card.budget {
+        let y = layout.budget_y;
+        c.text(20.0, y + 2.0, crate::ui_lang::t("DXGI 预算", "DXGI budget"), op(MUTED), 0);
+        c.text_right(w - 16.0, y + 2.0, budget, op(TEXT), 0, 240.0);
+    }
+    for (i, pool) in card.pools.iter().enumerate() {
+        let y = layout.pools_y0 + i as f32 * FULL_POOL_H;
+        c.circle(24.0, y + 9.0, 3.0, op(pool.colour));
+        c.text(32.0, y, &pool.name, op(MUTED), 0);
+        let (tx0, tx1) = (124.0, w - 116.0);
+        let (ty0, ty1) = (y + 8.0, y + 11.0);
+        c.round_rect(tx0, ty0, tx1, ty1, 1.5, rgba(WHITE, 0.10));
+        let frac = pool.share.clamp(0.0, 1.0);
+        if frac > 0.0 {
+            let end = (tx0 + frac * (tx1 - tx0)).max(tx0 + 3.0);
+            c.round_rect(tx0, ty0, end, ty1, 1.5, op(pool.colour));
+        }
+        c.text_right(w - 16.0, y + 1.0, &pool.value, op(TEXT), 0, 330.0);
+    }
+    if let Some(shared) = &card.shared {
+        let y = layout.shared_y;
+        c.text(20.0, y + 2.0, crate::ui_lang::t("共享显存", "Shared memory"), op(MUTED), 0);
+        c.text_right(w - 16.0, y + 2.0, shared, op(TEXT), 0, 200.0);
+    }
+    // Build section.
+    section_head(&mut c, 20.0, layout.build_head, crate::ui_lang::t("编译进度", "Build"));
+    for (i, row) in card.build.iter().enumerate() {
+        let y = layout.build_y0 + i as f32 * FULL_ROW_H;
+        c.circle(24.0, y + 10.0, 2.6, op(row.dot));
+        c.text(34.0, y + 2.0, &row.label, op(MUTED), 0);
+        c.text_right(w - 16.0, y + 2.0, &row.value, op(TEXT), 0, 200.0);
+    }
+    c.into_picture()
+}
+
+/// A section heading with its red accent bar.
+fn section_head(c: &mut Canvas, x: f32, y: f32, title: &str) {
+    c.round_rect(x, y + 1.0, x + 3.0, y + 15.0, 1.5, op(RED));
+    c.text(x + 10.0, y, title, op(TEXT), 0);
+}
+
+// ---------------------------------------------------------------------------
+// The frosted settings console (F10).
+
+pub(crate) const MENU_W: f32 = 1000.0;
+pub(crate) const MENU_H: f32 = 648.0;
+const RAIL_W: f32 = 232.0;
+const CONTENT_X: f32 = 266.0;
+const CONTENT_R: f32 = 966.0;
+const ROWS_Y: f32 = 92.0;
+const ROW_H: f32 = 32.0;
+const VISIBLE_ROWS: usize = 10;
+const VALUE_X: f32 = 626.0;
+const SLIDER_X0: f32 = 690.0;
+const SLIDER_X1: f32 = 850.0;
+const SLIDER_RESET_X: f32 = 858.0;
+const KEYBAR_Y: f32 = 606.0;
+
+/// The slider's synthetic grid columns, matching `larp-hle`'s FOV slider
+/// (`START`, `END` and the reset label's start `WHEN_AT`).
+const SLIDER_START_COL: f32 = 28.0;
+const SLIDER_END_COL: f32 = 40.0;
+const SLIDER_RESET_COL: f32 = 43.0;
+
+/// Where a row's slider sits in the console (logical pixels): the track and
+/// the reset button, for hit testing the mouse drag.
+pub(crate) struct SliderGeometry {
+    pub(crate) row_y: f32,
+    pub(crate) row_h: f32,
+    pub(crate) start_x: f32,
+    pub(crate) end_x: f32,
+    pub(crate) reset_x0: f32,
+    pub(crate) reset_x1: f32,
+}
+
+/// The geometry of the first slider row in `view`, unscaled.
+pub(crate) fn slider_geometry(view: &MenuView) -> Option<SliderGeometry> {
+    for (i, row) in view.rows.iter().take(VISIBLE_ROWS).enumerate() {
+        if let Some(slider) = &row.slider {
+            let y = ROWS_Y + i as f32 * ROW_H;
+            let reset_w = (Canvas::text_width(&slider.reset, 0) + 12.0).max(46.0);
+            return Some(SliderGeometry {
+                row_y: y,
+                row_h: ROW_H,
+                start_x: SLIDER_X0,
+                end_x: SLIDER_X1,
+                reset_x0: SLIDER_RESET_X,
+                reset_x1: SLIDER_RESET_X + reset_w,
+            });
+        }
+    }
+    None
+}
+
+/// Maps a pointer position (logical, relative to the console) to the
+/// synthetic slider column `larp-hle` expects, or `None`.
+pub(crate) fn slider_column_at(view: &MenuView, lx: f32, ly: f32, dragging: bool) -> Option<f32> {
+    let g = slider_geometry(view)?;
+    if !dragging && !(g.row_y..g.row_y + g.row_h).contains(&ly) {
+        return None;
+    }
+    if !dragging && (g.reset_x0..g.reset_x1).contains(&lx) {
+        return Some(SLIDER_RESET_COL + 1.0);
+    }
+    let frac = ((lx - g.start_x) / (g.end_x - g.start_x)).clamp(0.0, 1.0);
+    Some(SLIDER_START_COL + frac * (SLIDER_END_COL - SLIDER_START_COL))
+}
+
+/// Draws the F10 console at `look`'s scale.
+pub(crate) fn raster_menu(view: &MenuView, look: Look) -> Picture {
+    let mut c = Canvas::new(MENU_W, MENU_H, look.scale);
+    // The glass card and its red top rule.
+    c.round_rect_vgrad(0.0, 0.0, MENU_W, MENU_H, 10.0, rgba(BG, 0.62), rgba(BG, 0.55));
+    c.round_rect4(0.0, 0.0, MENU_W, 2.0, 9.0, 9.0, 0.0, 0.0, op(RED));
+    c.stroke_round_rect(0.5, 0.5, MENU_W - 0.5, MENU_H - 0.5, 10.0, 1.0, rgba(WHITE, 0.17));
+    // Left rail (its darker pane ends where the bottom key bar begins, so
+    // the key bar stays one uniform strip across the card).
+    c.round_rect4(0.0, 0.0, RAIL_W, KEYBAR_Y, 10.0, 0.0, 0.0, 0.0, rgba([0, 0, 0], 0.20));
+    // The rail's divider ends where the bottom key bar begins, so it never
+    // runs through the keycaps.
+    c.rect(RAIL_W, 2.0, RAIL_W + 1.0, KEYBAR_Y, rgba(WHITE, 0.07));
+    // Logo tile.
+    c.round_rect_vgrad(24.0, 24.0, 58.0, 58.0, 7.0, op(RED), op(RED_HI));
+    c.text(30.0, 29.0, ">", op(WHITE), 3);
+    c.rect(38.0, 46.0, 50.0, 48.5, op(WHITE));
+    c.text(66.0, 20.0, "VDL-FSR", op(TEXT), 3);
+    c.text(66.0, 44.0, "AMD UI · 0.4.0", op(DIM), 2);
+    // GAME badge and caption.
+    let game = "GAME";
+    let gw = Canvas::text_width(game, 2) + 12.0;
+    c.round_rect(24.0, 80.0, 24.0 + gw, 98.0, 3.0, rgba(RED, 0.22));
+    c.stroke_round_rect(24.0, 80.0, 24.0 + gw, 98.0, 3.0, 1.0, rgba(RED, 0.5));
+    c.text(30.0, 81.0, game, op(RED_HI), 2);
+    c.text(24.0 + gw + 8.0, 80.0, crate::ui_lang::t("图形与功能设置", "Graphics & features"), op(MUTED), 0);
+    c.rect(20.0, 112.0, RAIL_W - 20.0, 113.0, rgba(WHITE, 0.08));
+    // Navigation items.
+    let nav_y0 = 128.0;
+    let item_h = 46.0;
+    for (i, item) in view.nav.iter().enumerate() {
+        let y = nav_y0 + i as f32 * (item_h + 6.0);
+        let active = i == view.active_page;
+        if active {
+            c.round_rect_hgrad(14.0, y, RAIL_W - 14.0, y + item_h, 5.0, rgba(RED, 0.26), rgba(RED, 0.04));
+            c.round_rect(14.0, y + 6.0, 17.0, y + item_h - 6.0, 1.5, op(RED));
+        }
+        let icon_colour = if active { RED_HI } else { DIM };
+        nav_icon(&mut c, 34.0, y + item_h * 0.5, i, op(icon_colour));
+        c.text(58.0, y + 14.0, &item.title, op(if active { TEXT } else { MUTED }), 0);
+        c.text_right(
+            RAIL_W - 16.0,
+            y + 17.0,
+            &item.number,
+            op(if active { AMBER } else { DIM }),
+            2,
+            100.0,
+        );
+    }
+    // Rail footer: the current page and the total number of settings.
+    c.rect(20.0, 530.0, RAIL_W - 20.0, 531.0, rgba(WHITE, 0.08));
+    c.text(24.0, 544.0, crate::ui_lang::t("当前页面", "Current page"), op(MUTED), 2);
+    c.text_right(RAIL_W - 20.0, 540.0, &view.page_title, op(TEXT), 0, 120.0);
+    c.text(24.0, 568.0, crate::ui_lang::t("设置总数", "Settings"), op(MUTED), 2);
+    c.text_right(RAIL_W - 20.0, 564.0, &view.total_settings, op(TEXT), 0, 120.0);
+    // Header.
+    c.round_rect(CONTENT_X, 22.0, CONTENT_X + 4.0, 48.0, 1.5, op(RED));
+    c.text(CONTENT_X + 18.0, 20.0, &view.page_title, op(TEXT), 4);
+    c.text_clipped(
+        CONTENT_X + 18.0,
+        50.0,
+        &view.page_subtitle,
+        op(MUTED),
+        0,
+        CONTENT_R - 110.0,
+    );
+    let tail = format!(" / {}", view.page_total);
+    let tail_w = Canvas::text_width(&tail, 3);
+    c.text_right(CONTENT_R - tail_w, 28.0, &view.page_position, op(RED_HI), 3, 700.0);
+    c.text_right(CONTENT_R, 28.0, &tail, op(MUTED), 3, 700.0);
+    let (px0, px1) = (CONTENT_R - 80.0, CONTENT_R);
+    c.round_rect(px0, 56.0, px1, 58.0, 1.0, rgba(WHITE, 0.12));
+    let fill = view.progress.clamp(0.0, 1.0) * (px1 - px0);
+    if fill > 0.0 {
+        c.round_rect(px0, 56.0, px0 + fill.max(2.0), 58.0, 1.0, op(RED_HI));
+    }
+    c.rect(CONTENT_X, 80.0, CONTENT_R, 81.0, rgba(WHITE, 0.08));
+    // Setting rows.
+    for (i, row) in view.rows.iter().take(VISIBLE_ROWS).enumerate() {
+        draw_row(&mut c, row, ROWS_Y + i as f32 * ROW_H);
+    }
+    // About card.
+    let about_y = ROWS_Y + VISIBLE_ROWS as f32 * ROW_H + 12.0;
+    let lines: Vec<&String> = view.about.iter().take(3).collect();
+    let lc = lines.len().max(1) as f32;
+    let card_h = 40.0 + lc * 18.0;
+    let (cx0, cx1) = (CONTENT_X - 8.0, CONTENT_R + 6.0);
+    c.round_rect(cx0, about_y, cx1, about_y + card_h, 5.0, rgba([0, 0, 0], 0.22));
+    c.stroke_round_rect(cx0, about_y, cx1, about_y + card_h, 5.0, 1.0, rgba(WHITE, 0.10));
+    c.round_rect(cx0, about_y + 1.0, cx0 + 3.0, about_y + card_h - 1.0, 1.5, op(RED));
+    c.text(CONTENT_X + 8.0, about_y + 12.0, crate::ui_lang::t("提示", "About"), op(TEXT), 0);
+    for (i, line) in lines.iter().enumerate() {
+        c.rich_text(
+            CONTENT_X + 8.0,
+            about_y + 34.0 + i as f32 * 18.0,
+            line,
+            op(BODY),
+            0,
+            cx1 - 8.0,
+            rgba(WHITE, 0.10),
+            rgba(WHITE, 0.28),
+            op(TEXT),
+        );
+    }
+    let about_bottom = about_y + card_h;
+    // Effect line: heading with the accent bar, status dot and detail.
+    let ey = about_bottom + 14.0;
+    let (ex0, ex1) = (CONTENT_X - 8.0, CONTENT_R + 6.0);
+    c.round_rect(ex0, ey + 1.0, ex0 + 4.0, ey + 15.0, 1.5, op(RED));
+    let mut x = c.text(ex0 + 16.0, ey, &view.effect_title, op(TEXT), 0) + 12.0;
+    let tone_rgb = tone_colour(view.effect_tone);
+    if !view.effect_status.is_empty() {
+        c.circle(x + 2.5, ey + 9.0, 2.1, op(tone_rgb));
+        x = c.text(x + 9.0, ey, &view.effect_status, op(tone_rgb), 0) + 12.0;
+    }
+    let detail_w = Canvas::text_width(&view.effect_detail, 0);
+    let mut detail_y = None;
+    if !view.effect_detail.is_empty() {
+        if x + detail_w <= ex1 - 4.0 {
+            c.text(x, ey, &view.effect_detail, op(MUTED), 0);
+        } else {
+            detail_y = Some(ey + 20.0);
+        }
+    }
+    if let Some(dy) = detail_y {
+        c.text_clipped(ex0 + 16.0, dy, &view.effect_detail, op(MUTED), 0, ex1 - 4.0);
+    }
+    // Status line.
+    let sy = 573.0;
+    if !view.status.is_empty() {
+        let status_rgb = tone_colour(view.status_tone);
+        c.circle(ex0 + 3.0, sy + 9.0, 2.1, op(status_rgb));
+        c.text_clipped(ex0 + 11.0, sy, &view.status, op(status_rgb), 0, CONTENT_R - 150.0);
+    }
+    c.text_right(CONTENT_R, sy, &view.status_right, op(DIM), 0, 620.0);
+    // Bottom key bar.
+    c.round_rect4(0.0, KEYBAR_Y, MENU_W, MENU_H, 0.0, 0.0, 10.0, 10.0, rgba([0, 0, 0], 0.18));
+    c.rect(1.0, KEYBAR_Y, MENU_W - 1.0, KEYBAR_Y + 1.0, rgba(WHITE, 0.10));
+    let mut x = 16.0;
+    for (i, (key, label)) in view.keys.iter().enumerate() {
+        // The first three groups sit compactly inside the rail column; the
+        // rest start beyond its divider.
+        let left = i < 3;
+        if i == 3 {
+            x = RAIL_W + 20.0;
+        }
+        let pad = if left { 9.0 } else { 12.0 };
+        let cap_gap = if left { 3.0 } else { 4.0 };
+        let group_gap = if left { 6.0 } else { 16.0 };
+        let kw = Canvas::text_width(key, 0) + pad;
+        if x + kw + cap_gap + Canvas::text_width(label, 0) > CONTENT_R - 120.0 {
+            break;
+        }
+        c.round_rect(x, 617.0, x + kw, 637.0, 4.0, rgba(WHITE, 0.07));
+        c.stroke_round_rect(x, 617.0, x + kw, 637.0, 4.0, 1.0, rgba(WHITE, 0.20));
+        c.text(x + pad * 0.5, 618.0, key, op(TEXT), 0);
+        x += kw + cap_gap;
+        c.text(x, 618.0, label, op(MUTED), 0);
+        x += Canvas::text_width(label, 0) + group_gap;
+    }
+    c.text_right(
+        MENU_W - 28.0,
+        618.0,
+        &format!("VDL-FSR · {}", view.version),
+        op(DIM),
+        0,
+        600.0,
+    );
+    // Scroll indicator.
+    if let Some((top, total)) = view.scroll {
+        if total > VISIBLE_ROWS {
+            let track_y0 = ROWS_Y;
+            let track_y1 = ROWS_Y + VISIBLE_ROWS as f32 * ROW_H;
+            let track_h = track_y1 - track_y0;
+            let thumb_h = (track_h * VISIBLE_ROWS as f32 / total as f32).max(18.0);
+            let frac = top as f32 / total as f32;
+            let ty = track_y0 + frac * (track_h - thumb_h);
+            c.round_rect(MENU_W - 18.0, ty, MENU_W - 15.0, ty + thumb_h, 1.5, rgba(WHITE, 0.28));
+        }
+    }
+    c.into_picture()
+}
+
+/// Draws one setting row at logical y.
+fn draw_row(c: &mut Canvas, row: &MenuRow, y: f32) {
+    if row.label.is_empty() && row.value.is_empty() {
+        return;
+    }
+    if row.selected {
+        c.round_rect_hgrad(
+            CONTENT_X - 8.0,
+            y + 1.0,
+            CONTENT_R + 6.0,
+            y + ROW_H - 1.0,
+            4.0,
+            rgba(RED, 0.20),
+            rgba(RED, 0.02),
+        );
+        c.round_rect(CONTENT_X - 8.0, y + 1.0, CONTENT_X - 5.0, y + ROW_H - 1.0, 1.5, op(RED));
+    }
+    c.text(CONTENT_X + 16.0, y + 7.0, &row.label, op(TEXT), 0);
+    if let Some(slider) = &row.slider {
+        c.text(VALUE_X, y + 7.0, &row.value, op(TEXT), 0);
+        let (x0, x1) = (SLIDER_X0, SLIDER_X1);
+        let mid = y + 16.5;
+        c.round_rect(x0, mid - 1.5, x1, mid + 1.5, 1.5, rgba(WHITE, 0.14));
+        let frac = f32::from(slider.mark) / f32::from(u16::MAX);
+        let kx = x0 + frac * (x1 - x0);
+        if kx > x0 {
+            c.round_rect_hgrad(x0, mid - 1.5, kx, mid + 1.5, 1.5, op(RED), op(RED_HI));
+        }
+        c.circle(kx, mid, 4.5, op(RED_HI));
+        let rw = (Canvas::text_width(&slider.reset, 0) + 12.0).max(46.0);
+        let rx = SLIDER_RESET_X;
+        c.round_rect(rx, y + 6.0, rx + rw, y + 26.0, 4.0, rgba(WHITE, 0.06));
+        c.stroke_round_rect(rx, y + 6.0, rx + rw, y + 26.0, 4.0, 1.0, rgba(WHITE, 0.14));
+        let text_colour = if slider.reset_enabled { MUTED } else { DIM };
+        let tw = Canvas::text_width(&slider.reset, 0);
+        c.text(rx + (rw - tw) * 0.5, y + 7.0, &slider.reset, op(text_colour), 0);
+    } else if row.editing {
+        let tw = Canvas::text_width(&row.value, 0);
+        let pill_x0 = VALUE_X - 16.0;
+        let pill_x1 = VALUE_X + tw + 24.0;
+        c.round_rect(pill_x0, y + 4.0, pill_x1, y + 28.0, 4.0, rgba(RED, 0.12));
+        c.stroke_round_rect(pill_x0, y + 4.0, pill_x1, y + 28.0, 4.0, 1.0, rgba(RED, 0.55));
+        c.text(pill_x0 + 4.0, y + 7.0, "<", op(RED_HI), 0);
+        c.text(VALUE_X, y + 7.0, &row.value, op(TEXT), 0);
+        c.text(VALUE_X + tw + 4.0, y + 7.0, ">", op(RED_HI), 0);
+    } else if !row.value.is_empty() {
+        c.text_clipped(VALUE_X, y + 7.0, &row.value, op(TEXT), 0, CONTENT_R - 78.0);
+    }
+    if let Some((text, tone)) = &row.badge {
+        let (fg, bg, border) = badge_colours(*tone);
+        let bw = Canvas::text_width(text, 0) + 20.0;
+        let bx = CONTENT_R - bw;
+        c.round_rect(bx, y + 6.0, bx + bw, y + 26.0, 3.0, bg);
+        c.stroke_round_rect(bx, y + 6.0, bx + bw, y + 26.0, 3.0, 1.0, border);
+        c.text(bx + 10.0, y + 7.0, text, op(fg), 0);
+    }
+}
+
+fn badge_colours(tone: Tone) -> ([u8; 3], Rgba, Rgba) {
+    match tone {
+        Tone::Later | Tone::Fixed => (AMBER, rgba(AMBER, 0.14), rgba(AMBER, 0.5)),
+        Tone::Dim | Tone::Text | Tone::Heading => (MUTED, rgba(WHITE, 0.06), rgba(WHITE, 0.2)),
+        _ => (GREEN, rgba(GREEN, 0.14), rgba(GREEN, 0.5)),
+    }
+}
+
+fn tone_colour(tone: Tone) -> [u8; 3] {
+    match tone {
+        Tone::Now | Tone::Value => GREEN,
+        Tone::Later | Tone::Fixed => AMBER,
+        Tone::Dim | Tone::Text | Tone::Heading => MUTED,
+        Tone::Rgb(c) => c,
+    }
+}
+
+/// A small line icon for a navigation item: a monitor, sliders or a pad.
+fn nav_icon(c: &mut Canvas, cx: f32, cy: f32, kind: usize, colour: Rgba) {
+    match kind % 3 {
+        0 => {
+            c.stroke_round_rect(cx - 10.0, cy - 9.0, cx + 10.0, cy + 5.0, 2.0, 1.6, colour);
+            c.rect(cx - 2.0, cy + 5.0, cx + 2.0, cy + 9.0, colour);
+            c.rect(cx - 6.0, cy + 8.0, cx + 6.0, cy + 10.0, colour);
+        }
+        1 => {
+            for (k, knob) in [4.0f32, -3.0, 1.0].into_iter().enumerate() {
+                let y = cy - 6.0 + k as f32 * 6.0;
+                c.rect(cx - 10.0, y, cx + 10.0, y + 1.6, colour);
+                c.circle(cx + knob, y + 0.8, 2.2, colour);
+            }
+        }
+        _ => {
+            c.stroke_round_rect(cx - 11.0, cy - 6.0, cx + 11.0, cy + 6.0, 5.0, 1.6, colour);
+            c.circle(cx - 4.0, cy, 1.6, colour);
+            c.circle(cx + 5.0, cy - 2.0, 1.4, colour);
+            c.circle(cx + 7.5, cy + 1.5, 1.4, colour);
+        }
+    }
+}
+
