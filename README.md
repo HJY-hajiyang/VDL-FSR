@@ -95,11 +95,11 @@ Upscaling and frame generation are selected independently — they do not need t
 | Scheduler | 0 refused; 8.96 ms avg inside |
 | Longest Present gap (5 s window) | 34.0 ms; 0 over 50 ms in that window |
 
-**Cross-multiplier log samples** (same test platform: Ryzen 7 9700X / Radeon RX 9070 16GB / 32GB / 2560×1440 native; higher stable windows from different runs, not a controlled same-scene FPS comparison; the baseline row is from a 60 fps-capped window):
+**Cross-multiplier log samples** (same test platform: Ryzen 7 9700X / Radeon RX 9070 16GB / 32GB / 2560×1440 native; higher stable windows from different runs, not a controlled same-scene FPS comparison). The Off row is not separately benchmarked: ~41.5 fps is a reference from the 4× real-frame rate; the earlier 60 fps reading came from a 60 fps-capped window and is not a 2K native uncapped baseline. Run an Off test with F9/logs to replace it with exact numbers.
 
 | Mode | Real presents/s | Output pictures/s | Output factor | Pacing |
 | --- | --- | --- | --- | --- |
-| Frame generation Off (baseline) | 60.0 | 60.0 | 1.0× | None |
+| Frame generation Off (baseline estimate) | ~41.5 | ~41.5 | 1.0× | Not separately benchmarked; reference from 4× real-frame rate |
 | XeSS 2× | 43.2 | 86.4 | 2.0× | Provider native |
 | XeSS 3× | 39.0 | 117.1 | 3.0× | XeFGPacing |
 | XeSS 4× | 41.9 | 167.7 | 4.0× | XeFGPacing |
