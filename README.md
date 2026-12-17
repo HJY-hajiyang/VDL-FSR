@@ -71,10 +71,11 @@ Runtime DLLs are **not** bundled with the win64 archive. Install them online fro
 | Scheduler | 0 refused; 8.7–8.9 ms avg inside |
 | Longest Present gap (5 s windows) | 26.9–45.2 ms; 0 over 50 ms in typical windows |
 
-**Cross-multiplier log samples** (different runs, not a controlled FPS comparison):
+**Cross-multiplier log samples** (different runs, not a controlled FPS comparison; the baseline row is from a 60 fps-capped window):
 
 | Mode | Real presents/s | Output pictures/s | Output factor | Pacing |
 | --- | --- | --- | --- | --- |
+| Frame generation Off (baseline) | 60.0 | 60.0 | 1.0× | None |
 | XeSS 2× | 43.2 | 86.4 | 2.0× | Provider native |
 | XeSS 3× | 38.3 | 115.0 | 3.0× | XeFGPacing |
 | XeSS 4× | 38.5 | 154.1 | 4.0× | XeFGPacing |
