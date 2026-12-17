@@ -7,7 +7,7 @@
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE)
 [![Release](https://img.shields.io/badge/release-v0.4.0-orange)](../../releases)
 
-AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, and in-game performance overlays.
+AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, in-game performance overlays and a frosted-glass (glassmorphism) launcher.
 
 > **Bring your own game copy.** This repository contains only source code, tools and documentation. It does **not** include game files, game assets, saves, caches, proprietary SDK binaries or anti-cheat bypasses. The project is independent of the game's developer/publisher and of AMD / Intel / NVIDIA.
 
@@ -64,6 +64,23 @@ Runtime DLLs are **not** bundled with the win64 archive. Install them online fro
 - RX 9000: prefer FSR 4 frame generation (up to 2×), or switch to XeSS for 2×/3×/4×.
 - RX 7000 and older: FSR 4 frame generation is unavailable and FSR 3 frame generation is avoided; use XeSS 2×/3×/4× instead.
 - FSR 4 frame generation itself tops out at 2×; multi-frame 3×/4× is provided by the XeSS path with XeFGPacing.
+- RX 9000 therefore prefers FSR 4 frame generation, while RX 7000 and older use XeSS frame generation because FSR 4 FG is unavailable.
+
+### AMD upscaler + frame generator pairing
+
+Upscaling and frame generation are selected independently — they do not need to come from the same vendor:
+
+| GPU | Upscaler | Frame generator | Max FG rate | Notes |
+| --- | --- | --- | --- | --- |
+| RX 9000 | FSR 4 FP8 | FSR 4 frame generation | 2× | Native FSR 4 pairing; quality and stability first |
+| RX 9000 | FSR 4 FP8 | XeSS | 4× | Use for 3×/4× while keeping FSR 4 upscaling |
+| RX 7000 / 6000 | FSR 4 INT8 when supported, else FSR 3.1.6 | XeSS | 4× | Avoid FSR 3 frame generation; FSR 4 upscaling works with XeSS FG |
+| Older Radeon | FSR 3.1.6 | XeSS | 4× | XeSS frame generation only |
+
+- **FSR 4 upscaling + XeSS frame generation** is a recommended AMD configuration, especially on RX 7000 / 6000 where it combines FSR 4 upscaling with up to 4× frame generation.
+- On RX 9000, FSR 4 frame generation is capped at 2×; select XeSS as the frame generator to unlock 3×/4×.
+- Changing the frame generation technology (FSR 4 ↔ XeSS) requires a restart; while XeSS is active, Off / 2× / 3× / 4× can be switched live in F10.
+- RX 7000 and older: FSR 4 frame generation is unavailable and FSR 3 frame generation has compatibility issues, so the launcher greys out FSR 4 FG with a yellow explanation and points to XeSS.
 
 ### Measured performance (RX 9070, XeSS 4×)
 
@@ -166,7 +183,7 @@ Useful source files:
 
 Licensed under **GPL-3.0-or-later** — see [LICENSE](LICENSE).
 
-This is a downstream iteration by **hajiyang** built on the work of:
+This is a downstream iteration by **hajiyang**. Special thanks to **VODKA** and **vodka-rdna** for the compatibility-layer foundation, AMD workarounds and upstream iteration. Built on the work of:
 
 - [VODKA](https://github.com/skuza-oss/vodka) by skuza-oss and contributors — base runner
 - [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) by VGLALALA and contributors — AMD compatibility fixes and upstream iteration

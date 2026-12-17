@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-面向 **AMD Radeon 显卡** 的 Xbox Series 兼容层与启动器：在 Windows PC 上运行你自备的 Xbox Series 版本游戏，集成 **FSR 4 超分**、**XeSS 2× / 3× / 4× 帧生成**、**XeFGPacing 多帧节拍控制**，以及 F9 性能面板与 F10 游戏内设置菜单。
+面向 **AMD Radeon 显卡** 的 Xbox Series 兼容层与启动器：在 Windows PC 上运行你自备的 Xbox Series 版本游戏，集成 **FSR 4 超分**、**XeSS 2× / 3× / 4× 帧生成**、**XeFGPacing 多帧节拍控制**，以及 F9 性能面板、F10 游戏内设置菜单与毛玻璃（glassmorphism）风格启动器。
 
 > **需要自备游戏副本。** 本仓库只包含源码、工具与文档，不包含游戏本体、游戏资源、存档、缓存、专有 SDK 二进制或反作弊绕过。本项目与游戏开发商/发行商及 AMD / Intel / NVIDIA 无隶属关系。
 
@@ -59,6 +59,25 @@
 - RX 9000：优先使用 FSR 4 帧生成（最高 2×）；需要 3×/4× 时切换到 XeSS。
 - RX 7000 及更早：不支持 FSR 4 帧生成，FSR 3 帧生成也存在兼容问题，因此统一走 XeSS 2×/3×/4×。
 - FSR 4 帧生成本身最高只有 2×；本分支把多帧能力放在 XeSS 路径上（2×/3×/4× + XeFGPacing）。
+- 因此 RX 9000 优先走 FSR 4 帧生成，RX 7000 及更早因没有 FSR 4 补帧，改成 XeSS 补帧。
+
+---
+
+### AMD 超分与帧生成组合搭配
+
+超分（Upscaler）和帧生成（Frame generator）是独立选择，不需要强行同一家：
+
+| 显卡 | 推荐超分 | 推荐帧生成 | 最高补帧 | 说明 |
+| --- | --- | --- | --- | --- |
+| RX 9000 | FSR 4 FP8 | FSR 4 帧生成 | 2× | 原生 FSR 4 搭配，画质/稳定性优先 |
+| RX 9000 | FSR 4 FP8 | XeSS | 4× | 需要 3×/4× 时使用，超分仍是 FSR 4 |
+| RX 7000 / 6000 | 驱动支持时 FSR 4 INT8，否则 FSR 3.1.6 | XeSS | 4× | 不使用 FSR 3 帧生成；FSR 4 超分可以配 XeSS 补帧 |
+| 更早 Radeon | FSR 3.1.6 | XeSS | 4× | 仅 XeSS 帧生成 |
+
+- **FSR 4 超分 + XeSS 帧生成** 是 AMD 分支的推荐组合之一，尤其在 RX 7000 / 6000 上可获得 FSR 4 超分与最高 4× 补帧。
+- RX 9000 如果选择 FSR 4 帧生成，最高只有 2×；要开 3×/4× 必须把 Frame generator 切换为 XeSS。
+- 帧生成技术（FSR 4 ↔ XeSS）切换需重启游戏；XeSS 活跃时 Off / 2× / 3× / 4× 可在 F10 热切换。
+- RX 7000 及更早：FSR 4 补帧不可用，FSR 3 补帧存在兼容问题，所以启动器置灰 FSR 4 并给出黄色提示，统一推荐 XeSS。
 
 ---
 
@@ -259,7 +278,7 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 本项目使用 **GPL-3.0-or-later**，详见 [LICENSE](LICENSE)。
 
-这是 **hajiyang** 的下游迭代，基于以下工作：
+这是 **hajiyang** 的下游迭代，特别感谢 **VODKA** 与 **vodka-rdna** 提供的兼容层基础、AMD 变通与上游迭代，并基于以下工作：
 
 - [VODKA](https://github.com/skuza-oss/vodka) by skuza-oss 及其贡献者 —— 基础运行器
 - [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) by VGLALALA 及其贡献者 —— AMD 兼容性修复
