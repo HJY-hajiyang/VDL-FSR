@@ -16,7 +16,7 @@ AMD-focused compatibility layer and launcher for running the **Xbox Series versi
 ## Why VDL-FSR
 
 - **AMD-only pipeline, simplified.** Upscaling is automatic: RX 9000 uses FSR 4 FP8; RX 7000 / 6000 use FSR 4 INT8 when the driver supports it, otherwise FSR 3.1.6.
-- **Intel XeSS 3× / 4× frame generation.** Officially XeSS frame generation tops out at 2×; VDL-FSR unlocks 3× for `libxess_fg.dll 1.3.1.78` in memory and adds a pacing engine so generated frames are scheduled evenly instead of bursting.
+- **Intel XeSS 2× / 3× / 4× frame generation.** Officially XeSS frame generation tops out at 2×; VDL-FSR unlocks up to 4× (3 interpolated frames) for `libxess_fg.dll 1.3.1.78` in memory and adds a pacing engine so generated frames are scheduled evenly instead of bursting.
 - **Live F10 switching.** While XeSS frame generation is active, switch **2× / 3× / 4× / Off** in-game without restarting. Frame generation *technology* (FSR 4 vs XeSS) still requires a restart.
 - **Smart RX 7000 and older handling.** RX 9000 can choose FSR 4 or XeSS. RX 7000 and older are forced to XeSS, with FSR 4 frame generation greyed out and explained in the launcher.
 - **Real stability fixes.** GPU use-after-free on F10 frame-generation off, startup RT `ExecuteIndirect` crash, breakable-glass flicker, missing rain, night-light/glass stripes, and VRAM paging guards are all included.
@@ -169,7 +169,7 @@ Useful source files:
 
 **Why are 3× / 4× available on XeSS but not FSR 4?** FSR 4 frame generation in this pipeline is limited to 2×. The XeSS 3× / 4× path requires the exact `libxess_fg.dll 1.3.1.78` runtime; the launcher and in-game menu keep FSR 4 at 2× and disable 3×/4× when FSR 4 is selected.
 
-**XeSS 3× / 4× logs 3× numbers but motion feels like 1×?** That was the burst problem addressed in 0.4.0 by XeFGPacing. Check `logs/launcher.log` for `XeFG pacing:` lines after launching a game with 3× enabled.
+**XeSS 3× / 4× logs 3× numbers but motion feels like 1×?** That was the burst problem addressed in 0.4.0 by XeFGPacing. Check `logs/launcher.log` for `XeFG pacing:` lines after launching a game with 3× or 4× enabled.
 
 **Why does changing frame generation technique restart the game?** FSR 4 and XeSS create different swap-chain paths. Rate changes (2× / 3× / 4× / off) are live once XeSS is active; switching between FSR 4 and XeSS takes effect on next launch.
 
