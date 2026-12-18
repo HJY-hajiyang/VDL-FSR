@@ -2,10 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-https://img.shields.io/badge/platform-Windows%20x64-blue](#requirements)
-https://img.shields.io/badge/GPU-AMD%20Radeon-red](#requirements)
-https://img.shields.io/badge/license-GPL--3.0--or--later-green](LICENSE)
-https://img.shields.io/badge/release-v0.5.0p1-orange](../../releases)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.5.0p1](https://img.shields.io/badge/release-v0.5.0p1-orange)](../../releases)
 
 AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, experimental **AMD Neural Rendering (Mochizuki)** through AMD-NR / OptiScaler, in-game performance overlays and a frosted-glass (glassmorphism) launcher.
 
