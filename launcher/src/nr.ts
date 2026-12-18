@@ -51,9 +51,8 @@ function nrLabelHtml(): string {
     const base = raw.replace(/（實驗性）$/, '')
     return `${esc(base)}<span class="nr-experimental">（實驗性,NR參數調節路徑:遊戲執行時-F10-神經）</span>`
   }
-  const match = raw.match(/^(.*?)([（(][^（）()]*[）)])$/)
-  if (match) return `${esc(match[1])}<span class="nr-experimental">${esc(match[2])}</span>`
-  return esc(raw)
+  const base = raw.replace(/\s*[（(][^（）()]*[）)]$/, '')
+  return `${esc(base)}<span class="nr-experimental">(Experimental · NR settings: in-game F10 → Neural)</span>`
 }
 
 function nrDepsWarning(): string {
