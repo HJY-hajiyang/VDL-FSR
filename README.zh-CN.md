@@ -1,4 +1,4 @@
-# VDL-FSR 0.4.0
+# VDL-FSR 0.5.0p2
 
 [English](README.md) · **简体中文**
 
@@ -83,7 +83,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](../../releases/latest) 下载 **`VDL-FSR-0.4.0-win64.zip`**，解压到游戏目录之外的独立文件夹。
+1. 从 [Releases](../../releases/latest) 下载 **`VDL-FSR-0.5.0p2-win64.zip`**，解压到游戏目录之外的独立文件夹。
 2. 运行 **`vdl-fsr-launcher.exe`**。
 3. 选择游戏目录（包含 `MicrosoftGame.config` 的文件夹）。
 4. 打开启动器 **运行库** 页，安装或导入必需运行库：
@@ -174,7 +174,7 @@ deadlines 34717 calls, 11573 rebased, 11543 clamped
 
 ## 对比表格
 
-### VDL-FSR 0.4.0 与上游 VODKA-rdna 的差异
+### VDL-FSR 0.5.0p2 与上游 VODKA-rdna 的差异
 
 | 能力 | VODKA-rdna | VDL-FSR 0.4.0 |
 | --- | --- | --- |
