@@ -576,7 +576,7 @@ pub(crate) fn raster_menu(view: &MenuView, look: Look) -> Picture {
     c.text(30.0, 29.0, ">", op(WHITE), 3);
     c.rect(38.0, 46.0, 50.0, 48.5, op(WHITE));
     c.text(66.0, 20.0, "VDL-FSR", op(TEXT), 3);
-    c.text(66.0, 44.0, "AMD UI · 0.5.0p3", op(DIM), 2);
+    c.text(66.0, 44.0, "AMD UI · 0.5.0p4", op(DIM), 2);
     // GAME badge and caption.
     let game = "GAME";
     let gw = Canvas::text_width(game, 2) + 12.0;

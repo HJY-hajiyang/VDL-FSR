@@ -257,11 +257,18 @@ fn ready() -> Option<&'static Ready> {
 /// over unbuilt structures ([`drop_unbuilt`]) does not cover it: it is the first tracing
 /// frames meeting the world's loading, not what is traced. Held back, 8 of 8 boots kept the
 /// device, and the lighting was the same once they ran.
+///
+/// RDNA 4 defaults to no hold: tested on RX 9070 with `LARP_RT_HOLD_FRAMES=0`, entry shadows
+/// were clean without device errors (VODKA 0.8.1 also has no hold). Older AMD keeps the
+/// RX 7600-era hold until the submitted-generation guard is ported; set
+/// `LARP_RT_HOLD_FRAMES` to override either way.
 fn held() -> bool {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     let frames = *FRAMES.get_or_init(|| {
         let asked = std::env::var("LARP_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok());
-        let n = asked.unwrap_or(if larp_shader::emit::host_is_amd() { 60 } else { 0 });
+        let n = asked.unwrap_or(
+            if larp_shader::emit::host_is_amd() && !larp_shader::emit::host_is_rdna4() { 60 } else { 0 },
+        );
         if n > 0 {
             tracing::info!(
                 frames = n,
@@ -2006,6 +2013,35 @@ fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
     let own = s.by_id.values().filter(|b| b.own).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
+}
+
+/// Current backing, leased bytes and cumulative title compaction results, for
+/// the card summary. Read only.
+pub(crate) struct RtMemory {
+    pub slabs: u64,
+    pub leased: u64,
+    pub slab_count: usize,
+    pub own_slabs: usize,
+    pub compact_unread: u64,
+    pub title_compacted: u64,
+    pub compacted_from: u64,
+    pub compacted_to: u64,
+}
+
+/// Snapshot of the RT slab and compaction counters for diagnostics.
+pub(crate) fn memory() -> RtMemory {
+    let s = slabs();
+    let get = |i: usize| C[i].load(Ordering::Relaxed);
+    RtMemory {
+        slabs: s.by_id.values().map(|b| b.len).sum(),
+        leased: s.leased,
+        slab_count: s.by_id.len(),
+        own_slabs: s.by_id.values().filter(|b| b.own).count(),
+        compact_unread: get(C_COMPACT_UNREAD),
+        title_compacted: get(C_COMPACTED),
+        compacted_from: get(C_COMPACTED_FROM),
+        compacted_to: get(C_COMPACTED_TO),
+    }
 }
 
 // ---- the title's structure memory ----

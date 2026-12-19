@@ -280,12 +280,13 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
-        // to each frame, 3 two, 4 three.
+        // to each frame, 3 two, 4 three, 6 five.
         Target::FrameGeneration => match text.trim() {
             "0" => Some(0.0),
             "1" | "2" => Some(1.0),
             "3" => Some(2.0),
             "4" => Some(3.0),
+            "6" => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // One of the title's sizes, by its text (`2560x1440`).
@@ -1355,9 +1356,11 @@ mod tests {
     fn frame_generation_offers_3x_and_4x_and_parses_them() {
         let def = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
         let texts: Vec<&str> = def.choices.iter().map(|c| c.text).collect();
-        assert_eq!(texts, ["off", "2x", "3x", "4x"]);
+        assert_eq!(texts, ["off", "2x", "3x", "4x", "6x"]);
         assert_eq!(def.choices[2].value, 2.0);
         assert_eq!(def.choices[3].value, 3.0);
+        assert_eq!(def.choices[4].value, 5.0);
+        assert_eq!(parse(def, "6x"), Some(Some(5)));
         assert_eq!(parse(def, "4x"), Some(Some(3)));
         assert_eq!(parse(def, "3x"), Some(Some(2)));
         assert_eq!(parse(def, "2x"), Some(Some(1)));
@@ -1367,6 +1370,11 @@ mod tests {
         let generation = opts.iter_mut().find(|o| o.def.key == "frame_generation").unwrap();
         generation.env = None;
         assert_eq!(generation.written(), Some(3.0));
+        let six = file::File::parse("[picture]\nframe_generation = 6x\n");
+        let mut opts = options(Path::new("settings.ini"), &six);
+        let generation = opts.iter_mut().find(|o| o.def.key == "frame_generation").unwrap();
+        generation.env = None;
+        assert_eq!(generation.written(), Some(5.0));
     }
 
     #[test]

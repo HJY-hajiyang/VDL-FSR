@@ -116,6 +116,8 @@ pub(crate) enum Kind {
 
 /// How many [`Kind`]s there are.
 const KINDS: usize = 6;
+/// The card kinds, in the summary's order.
+const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles];
 
 /// A heap's size on a card with under [`SMALL_CARD`] of its own memory. A
 /// heap goes back only when every piece of it is free, and the buffers a
@@ -893,4 +895,14 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+/// Free pieces including empty spares, in [`CARD_KINDS`] order. `None` when
+/// the pool lock is busy so the summary never waits on the frame thread.
+pub(crate) fn card_free_mb() -> [Option<u64>; 3] {
+    let Ok(pools) = POOLS.try_lock() else { return [None; 3] };
+    CARD_KINDS.map(|kind| {
+        let free: u64 = pools[kind as usize].heaps.iter().flatten().map(|h| h.free_bytes).sum();
+        Some(free >> 20)
+    })
 }
