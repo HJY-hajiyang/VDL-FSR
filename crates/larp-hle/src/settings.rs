@@ -377,7 +377,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
-        Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(0.85) * 100.0).round() as u32),
+        Target::PanelScale => larp_gpu::overlay::ask_panel_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::MenuScale => larp_gpu::overlay::ask_menu_scale((value.unwrap_or(1.0) * 100.0).round() as u32),
         Target::FontSize => {
             let percent = match value {
@@ -1455,7 +1455,7 @@ mod tests {
             assert_eq!(panel_scale(), 75);
             for (label, percent) in [
                 ("85%", 85), ("100%", 100), ("125%", 125), ("150%", 150), ("200%", 200),
-                ("250%", 250), ("300%", 300), ("default", 85), ("50%", 50), ("75%", 75),
+                ("250%", 250), ("300%", 300), ("default", 100), ("50%", 50), ("75%", 75),
             ] {
                 press(CONFIRM);
                 press(RIGHT);

@@ -106,7 +106,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::MenuScale => Some("100%"),
-            Target::PanelScale => Some("85%"),
+            Target::PanelScale => Some("100%"),
             Target::FontSize => None,
         }
     }
@@ -348,6 +348,7 @@ const PANEL_SCALES: &[Choice] = &[
 const MENU_SCALES: &[Choice] = &[
     c("50%", 0.50),
     c("75%", 0.75),
+    c("85%", 0.85),
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
@@ -943,7 +944,7 @@ mod tests {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);
         assert_eq!(def.target, Target::PanelScale);
-        assert_eq!(def.target.layer_default(), Some("85%"));
+        assert_eq!(def.target.layer_default(), Some("100%"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("LARP_PANEL_SCALE"));

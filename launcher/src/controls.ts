@@ -159,6 +159,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'rx7000MemoryTuning',
+    label: 'Memory tuning (RX 7000)',
+    description: 'Reuse test',
+    control: 'toggle',
+  },
+  {
     key: 'pipelineWorkers',
     label: 'Shader compile process limit',
     description: 'Caps how many pipeline compilers run at once. Auto uses 8, or 12 on 16+ thread CPUs with 32 GB+ RAM; 16 is faster but AMD\'s amdxc64 may be unstable with too many. An explicit LARP_PIPELINE_WORKERS environment variable still overrides this.',
@@ -397,6 +403,7 @@ export const advancedEngineFields: string[] = [
   'keptMipsMb',
   'dstorageCacheGb',
   'rx9000MemoryTuning',
+  'rx7000MemoryTuning',
   'pipelineWorkers',
   'scaling_mode',
   'taa',

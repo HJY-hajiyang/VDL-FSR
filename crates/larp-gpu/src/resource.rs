@@ -3161,6 +3161,72 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
 static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+/// Whether placed textures of memory the pager unmaps are evicted from
+/// [`PLACED_TEXTURES`] (`LARP_PLACED_UNMAP_EVICT`, default on).
+fn unmap_evict() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PLACED_UNMAP_EVICT", "evict placed textures on pager unmap")
+}
+
+/// Placed textures whose GPU ranges the pager gave back: detached from
+/// [`PLACED_TEXTURES`] in one batch before the memory can be handed out
+/// again, their staged views invalidated and their resources retired once
+/// pending submissions finish (VODKA 0.8.1 `PlacedEvicted`).
+pub(crate) struct PlacedEvicted {
+    enabled: bool,
+    changed: Vec<u64>,
+    removed: Vec<Held>,
+}
+
+impl PlacedEvicted {
+    pub(crate) fn new() -> Self {
+        Self { enabled: unmap_evict(), changed: Vec::new(), removed: Vec::new() }
+    }
+
+    /// Removes every placed texture whose address lies in `ranges`
+    /// (`(at, len)`). No callbacks, final drops or other locks are run
+    /// while the placed-texture table is held.
+    pub(crate) fn take_batch(&mut self, ranges: &[(u64, u64)]) {
+        if ranges.is_empty() || !self.enabled {
+            return;
+        }
+        let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        for &(at, len) in ranges {
+            let end = at.saturating_add(len.max(1));
+            let keys: Vec<(u64, [u32; 14])> =
+                map.range((at, [0; 14])..(end, [0; 14])).map(|(k, _)| *k).collect();
+            if keys.is_empty() {
+                continue;
+            }
+            self.changed.push(at);
+            for key in keys {
+                if let Some(r) = map.remove(&key) {
+                    self.removed.push(Held(r as This));
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, retire: impl FnOnce(Vec<Held>)) {
+        if !self.enabled {
+            return;
+        }
+        for &at in &self.changed {
+            crate::descriptor::stage::changed(at, at + 1);
+        }
+        self.changed.clear();
+        if !self.removed.is_empty() {
+            retire(std::mem::take(&mut self.removed));
+        }
+    }
+}
+
+impl Drop for PlacedEvicted {
+    fn drop(&mut self) {
+        self.finish(crate::host::retire);
+    }
+}
+
 /// The placed textures asked for with filler words set, as asked
 /// (address and description), counted only in diagnostics builds.
 #[cfg(feature = "diagnostics")]

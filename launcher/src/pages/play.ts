@@ -271,8 +271,9 @@ function renderHero(): string {
     </div>
     <aside class="hero-side">
       <span class="hero-side-title">${tx('Special notice')}</span>
-      <span>${tx('Downstream iteration · Free to use and share · Never pay')}</span>
-      <span class="hero-side-credit">${tx('Maintainer:')} <b>hajiyang</b></span>
+      <span>${tx('Free to use and share · Never pay')}</span>
+      <span class="hero-side-credit">${tx('Builder:')} <b>hajiyang</b></span>
+      <button type="button" class="hero-link hero-side-link" data-external-url="https://github.com/HJY-hajiyang/VDL-FSR">VDL-FSR</button>
     </aside>
     <div class="hero-stats">
       <div><span class="hero-stat-label">${esc(t('Game folder'))}</span><bdi dir="ltr" class="hero-stat-path" title="${esc(state.config.paths.gameDir)}">${esc(state.config.paths.gameDir)}</bdi></div>

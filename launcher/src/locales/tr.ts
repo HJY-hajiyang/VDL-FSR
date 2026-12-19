@@ -1263,4 +1263,6 @@ export default {
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× kare oluşturma",
   "{0} · {1} video memory": "{0} · Ekran kartı belleği: {1}",
   "The launcher may not be perfect, but I hope you have fun": "Başlatıcı kusursuz olmayabilir ama umarım eğlenirsin",
+  "Memory tuning (RX 7000)": "Bellek optimizasyonu (RX 7000)",
+  "Reuse test": "Yeniden kullanım testi",
 } satisfies Record<string, string>

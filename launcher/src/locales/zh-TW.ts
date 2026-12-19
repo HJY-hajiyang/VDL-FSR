@@ -1483,8 +1483,8 @@ export default {
   "AMD-NR": "AMD-NR",
   "Upstream vdr-git": "上游vdr-git",
   "Special notice": "特別說明",
-  "Downstream iteration · Free to use and share · Never pay": "下游迭代 · 免費使用傳播 · 請勿付費",
-  "Maintainer:": "迭代者：",
+  "Free to use and share · Never pay": "請免費使用與傳播 請勿付費",
+  "Builder:": "構建者：",
   "Running": "執行中",
   "HDR10": "HDR10",
   "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.": "即時縮放物件與草地的細節距離，並在低於 100% 時提高小物件剔除閾值，以減少 CPU 繪製呼叫。",
@@ -1513,4 +1513,6 @@ export default {
   "3× and 4× frame generation require XeSS (FSR is limited to 2×).": "3×/4× 影格生成需要 XeSS（FSR 最高 2×）。",
   "Press F10 in game to change graphics and overlays.": "按 F10 調整畫質、超分與影格生成。",
   "Review launch output and runtime status.": "查看啟動輸出與執行環境驗證狀態。",
+  "Memory tuning (RX 7000)": "顯示記憶體最佳化（RX 7000）",
+  "Reuse test": "複用測試",
 } satisfies Record<string, string>

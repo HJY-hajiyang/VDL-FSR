@@ -1444,4 +1444,6 @@ export default {
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} 2× 프레임 생성",
   "{0} · {1} video memory": "{0} · 비디오 메모리 {1}",
   "The launcher may not be perfect, but I hope you have fun": "런처가 완벽하지는 않지만, 즐겁게 플레이하시길 바랍니다",
+  "Memory tuning (RX 7000)": "메모리 최적화 (RX 7000)",
+  "Reuse test": "재사용 테스트",
 } satisfies Record<string, string>

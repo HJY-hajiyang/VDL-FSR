@@ -126,6 +126,11 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
+    /// Respect a lower launch budget. A zero DXGI budget gives no usable limit.
+    pub(crate) fn over_budget(&self) -> bool {
+        self.budget != 0 && self.used > self.budget
+    }
+
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -599,6 +604,13 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+/// Start checking for stranded texture memory once sampled use passes the
+/// placement cap, or sooner if the card is within 256 MiB of its target.
+/// (VODKA 0.8.1, adapted from Arkenoz's VODKA #1008.)
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler_on()))
 }
 
 /// Whether Ray Reconstruction or frame generation is on, so takes card

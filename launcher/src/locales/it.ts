@@ -1263,4 +1263,6 @@ export default {
   "{0} {1} + {0} FG 2×": "{0} {1} + {0} FG (2×)",
   "{0} · {1} video memory": "{0} · {1} di memoria video",
   "The launcher may not be perfect, but I hope you have fun": "Il launcher potrebbe non essere perfetto, ma spero che ti divertirai",
+  "Memory tuning (RX 7000)": "Ottimizzazione memoria (RX 7000)",
+  "Reuse test": "Test di riutilizzo",
 } satisfies Record<string, string>

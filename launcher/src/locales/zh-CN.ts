@@ -1473,9 +1473,11 @@ export default {
   "AMD-NR": "AMD-NR",
   "Upstream vdr-git": "上游vdr-git",
   "Special notice": "特别说明",
-  "Downstream iteration · Free to use and share · Never pay": "下游迭代 · 免费使用传播 · 请勿付费",
-  "Maintainer:": "迭代者：",
+  "Free to use and share · Never pay": "请免费使用与传播 请勿付费",
+  "Builder:": "构建者：",
   "AMD Neural Rendering (Experimental)": "AMD 神经渲染（实验性）",
   "Neural Rendering runtime is missing or incomplete ({0}). Install the AMD Neural Rendering dependencies from the Runtimes page first.": "神经渲染运行库未安装或不完整（{0}），请先到“运行库”页安装 AMD 神经渲染依赖。",
   "Runs Mochizuki neural rendering before FSR upscaling. Saved to OptiScaler.ini and takes effect on the next game launch.": "在 FSR 超分之前运行望月（Mochizuki）神经渲染；写入 OptiScaler.ini，下次启动游戏生效。",
+  "Memory tuning (RX 7000)": "显存优化（RX 7000）",
+  "Reuse test": "复用测试",
 } satisfies Record<string, string>
