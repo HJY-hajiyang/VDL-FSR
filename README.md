@@ -2,11 +2,11 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.5.0p2](https://img.shields.io/badge/release-v0.5.0-p2-orange)](../../releases)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.5.0p3](https://img.shields.io/badge/release-v0.5.0-p3-orange)](../../releases)
 
 > **Highlights — built in:** **AMD Neural Rendering (NR · Mochizuki, experimental)** with a launcher switch, in-game **F10 → Neural Rendering** page and **F11** live toggle · **Intel XeSS 2× / 3× / 4× frame generation** with **XeFGPacing** and live **2× / 3× / 4× / Off** switching in F10.
 
-AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, experimental **AMD Neural Rendering (Mochizuki)** through AMD-NR / OptiScaler, in-game performance overlays and a frosted-glass (glassmorphism) launcher.
+AMD-focused compatibility layer and launcher for running the **Xbox Series version of the game** on Windows PC — with **FSR 4 upscaling**, **XeSS 2× / 3× / 4× frame generation**, a real-time **XeFGPacing** scheduler, **built-in AMD Neural Rendering (NR · Mochizuki, experimental)**, in-game performance overlays and a frosted-glass (glassmorphism) launcher.
 
 > **Bring your own game copy.** This repository contains only source code, tools and documentation. It does **not** include game files, game assets, saves, caches, proprietary SDK binaries or anti-cheat bypasses. The project is independent of the game's developer/publisher and of AMD / Intel / NVIDIA.
 
@@ -15,20 +15,34 @@ AMD-focused compatibility layer and launcher for running the **Xbox Series versi
 ## Why VDL-FSR
 
 - **AMD-only pipeline, simplified.** Upscaling is automatic: RX 9000 uses FSR 4 FP8; RX 7000 / 6000 use FSR 4 INT8 when the driver supports it, otherwise FSR 3.1.6.
-- **AMD Neural Rendering (Experimental).** Mochizuki neural rendering runs before FSR upscaling through the optional AMD-NR / OptiScaler runtime, with launcher switches, an F10 Neural Rendering page, F11 live toggle and F9 status. When off, no AMD-NR hooks are mounted.
+- **Built-in AMD Neural Rendering (experimental).** Mochizuki neural rendering runs before FSR upscaling inside VDL-FSR (runtime dependencies install or repair from the launcher's Runtimes page), with launcher switches, an F10 Neural Rendering page, F11 live toggle and F9 status. When off, no AMD-NR hooks are mounted.
 - **Intel XeSS 2× / 3× / 4× frame generation.** Officially XeSS frame generation tops out at 2×; VDL-FSR unlocks up to 4× (3 interpolated frames) for `libxess_fg.dll 1.3.1.78` in memory and adds a pacing engine so generated frames are scheduled evenly instead of bursting.
 - **Live F10 switching.** While XeSS frame generation is active, switch **2× / 3× / 4× / Off** in-game without restarting. Frame generation *technology* (FSR 4 vs XeSS) still requires a restart.
 - **Smart RX 7000 and older handling.** RX 9000 can choose FSR 4 or XeSS. RX 7000 and older are forced to XeSS, with FSR 4 frame generation greyed out and explained in the launcher.
 - **Shader compile process limit.** Cap concurrent pipeline compiler processes in **Settings → Advanced** (`Auto` / `8` / `12` / `16`) to avoid AMD `amdxc64` instability and keep shader preparation predictable.
 - **RX 9000 memory tuning.** On RX 9000 (RDNA 4), staged texture trimming and early release of unseen fine textures reduce long-session VRAM growth, alongside tighter growth accounting and idle buffer trimming.
+- **RX 7000 and older memory tuning.** An optional **Memory tuning (RX 7000)** row (on by default) applies the same staged texture trimming and early release of unseen fine textures to RX 7000 and older Radeon cards.
+- **Mouse, keyboard and vehicle polish.** Self-adapting mouse/right-stick prediction, logical mouse-button swap (`SM_SWAPBUTTON`), keyboard-edge menu focus, drill/train trigger context, per-slice mip completion masks and stock camera auto-centering after mouse idle.
 - **Real stability fixes.** GPU use-after-free on F10 frame-generation off, startup RT `ExecuteIndirect` crash, breakable-glass flicker, missing rain, night-light/glass stripes, and VRAM paging guards are all included.
 - **Modern overlays and launcher.** Frosted-glass (glassmorphism) UI styling, F9 performance cockpit, F10 console-style settings menu, GPU/CPU/VRAM telemetry, 13 launcher languages, and in-game English / Chinese overlays.
 
 ---
 
+## Screenshots
+
+| Launcher (Play) | Performance overlay (F9) |
+| --- | --- |
+| ![Launcher Play page](assets/01-launcher-play.webp) | ![F9 performance overlay](assets/03-performance-overlay.webp) |
+
+| In-game settings (F10) | Compact status bar |
+| --- | --- |
+| ![F10 in-game settings menu](assets/04-f10-menu.webp) | ![Compact status bar](assets/05-status-bar.webp) |
+
+---
+
 ## Quick start
 
-1. Download **`VDL-FSR-0.5.0p2-win64.zip`** from the [latest release](../../releases/latest) and extract it outside your game folder.
+1. Download **`VDL-FSR-0.5.0p3-win64.zip`** from the [latest release](../../releases/latest) and extract it outside your game folder.
 2. Run **`vdl-fsr-launcher.exe`**.
 3. Select your game folder (the folder containing `MicrosoftGame.config`) and your VDL-FSR core if needed.
 4. Open **Runtimes** in the launcher and install or import the required runtimes:
@@ -87,9 +101,9 @@ Upscaling and frame generation are selected independently — they do not need t
 
 ---
 
-## Neural Rendering (Experimental)
+## Built-in Neural Rendering (Experimental)
 
-AMD Neural Rendering (Mochizuki) is an **optional experimental** feature that runs before FSR upscaling through the AMD-NR / OptiScaler runtime. Back up your saves and configuration before testing.
+AMD Neural Rendering (NR · Mochizuki) is a **built-in, optional experimental** feature that runs before FSR upscaling, controlled entirely from VDL-FSR (its AMD-NR / Mochizuki runtime dependencies install from the launcher's Runtimes page). Back up your saves and configuration before testing.
 
 - **Launcher switches** — enable or disable NR in **Play → Graphics** and **Settings → Upscaling & Frame Generation**.
 - **F10 → Neural Rendering** — exposes NR model, render scale, passes, intensity, style, temporal stability and remaining Mochizuki controls, with live hot-apply while NR is running.
@@ -147,6 +161,7 @@ If automatic installation is unavailable, download `VDL-FSR-NR-deps.zip` from th
 
 - **Shader compile process limit** — `Auto` / `8` / `12` / `16`. Caps how many pipeline compiler processes run at once. `Auto` uses 8, or 12 on CPUs with 16+ threads and 32 GB+ RAM. `16` is faster but AMD's `amdxc64` may be unstable with too many concurrent workers. An explicit `LARP_PIPELINE_WORKERS` environment variable still takes priority.
 - **Memory tuning (RX 9000)** — on by default on RX 9000 (RDNA 4). Trims kept textures in steps with small ones kept last, releases fine textures unseen for about a second early (`LARP_SMART_TRIM`, `LARP_VIEW_RESIDENCY`), and works with idle list-buffer trimming and growth accounting fixes to reduce long-session VRAM growth.
+- **Memory tuning (RX 7000)** — on by default for RX 7000 and older Radeon cards (not applied to RX 9000, which has its own row). Same staged trimming and early release of unseen fine textures (`LARP_SMART_TRIM`, `LARP_VIEW_RESIDENCY`).
 
 ---
 
