@@ -99,18 +99,6 @@ AMD 神经渲染（NR · 望月 Mochizuki）已内置集成到 VDL-FSR，作为*
 
 ---
 
-## 截图
-
-| 启动器 Play 页 | F9 性能面板 |
-| --- | --- |
-| ![启动器 Play 页](assets/01-launcher-play.webp) | ![F9 性能面板](assets/03-performance-overlay.webp) |
-
-| F10 游戏内设置 | 窄条状态栏 |
-| --- | --- |
-| ![F10 游戏内设置](assets/04-f10-menu.webp) | ![窄条状态栏](assets/05-status-bar.webp) |
-
----
-
 ## 快速开始
 
 1. 从 [Releases](../../releases/latest) 下载 **`VDL-FSR-0.5.0p3-win64.zip`**，解压到游戏目录之外的独立文件夹。

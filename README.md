@@ -28,18 +28,6 @@ AMD-focused compatibility layer and launcher for running the **Xbox Series versi
 
 ---
 
-## Screenshots
-
-| Launcher (Play) | Performance overlay (F9) |
-| --- | --- |
-| ![Launcher Play page](assets/01-launcher-play.webp) | ![F9 performance overlay](assets/03-performance-overlay.webp) |
-
-| In-game settings (F10) | Compact status bar |
-| --- | --- |
-| ![F10 in-game settings menu](assets/04-f10-menu.webp) | ![Compact status bar](assets/05-status-bar.webp) |
-
----
-
 ## Quick start
 
 1. Download **`VDL-FSR-0.5.0p3-win64.zip`** from the [latest release](../../releases/latest) and extract it outside your game folder.
