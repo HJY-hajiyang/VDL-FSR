@@ -4,7 +4,7 @@
 
 [![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.5.0p4](https://img.shields.io/badge/release-v0.5.0-p4-orange)](../../releases)
 
-> **VDL-FSR** is an AMD-focused downstream iteration of the VODKA / larp compatibility layer, and the **first branch to ship native, built-in XeSS multi-frame generation** — unlocking **2× / 3× / 4× / 6×** frame generation directly inside the compatibility layer, **not through OptiScaler or external DLL injection**.
+> **VDL-FSR** is an AMD-focused downstream iteration of the VODKA / larp compatibility layer, **one of the VDK iterations**, and the **first branch to ship native, built-in XeSS multi-frame generation** — with the implementation **jointly submitted to the VDK-RDNA branch author** — unlocking **2× / 3× / 4× / 6×** frame generation directly inside the compatibility layer, **not through OptiScaler or external DLL injection**.
 >
 > The multi-frame path is implemented in-memory for `libxess_fg.dll 1.3.1.78` (`xeunlock.rs`), paired with the built-in **XeFGPacing** scheduler (`xepacing.rs`) so generated frames are paced evenly instead of bursting, live **Off / 2× / 3× / 4× / 6×** switching in F10 (`xefg.rs`), and a wall-clock pacing fallback for stability. The implementation is kept modular so the feature work can also be contributed upstream to the VODKA / larp lineage.
 
