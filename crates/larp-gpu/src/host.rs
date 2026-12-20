@@ -1910,6 +1910,10 @@ fn create() -> windows::core::Result<Host> {
         // lane going on past their kills (`LARP_KILLS_GO_ON`).
         let wine = on_wine();
         larp_shader::emit::set_host_wine(wine);
+        if let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            let name = String::from_utf16_lossy(&d.Description);
+            crate::vendor::init(d.VendorId, d.DeviceId, name.trim_end_matches('\0'), wine);
+        }
         if amd && let Some(d) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
             crate::pipeline::set_glass_safe_device(d.DeviceId);
         }
@@ -12017,6 +12021,11 @@ impl HostList {
     pub(crate) fn note_gpu_barrier_work(&self) {
         self.note_gpu_commands(|| true);
     }
+
+    /// Barriers this layer queues are recorded at once on this fork; kept
+    /// for the ray-tracing port's call sites.
+    #[inline(always)]
+    pub(crate) fn flush_pending_barriers(&self) {}
 
     pub(crate) fn invalidate_twin_contents(&self) {
         if self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED {

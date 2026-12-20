@@ -200,6 +200,11 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// The card's figures when it reports a usable budget.
+pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
