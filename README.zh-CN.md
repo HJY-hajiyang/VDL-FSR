@@ -2,6 +2,10 @@
 
 [English](README.md) · **简体中文**
 
+> **VDL-FSR** 是基于 VODKA / larp 兼容层的 AMD 向迭代分支，也是**首个在兼容层内置原生 XeSS 多倍帧生成**的分支——直接在兼容层内部解锁 **2× / 3× / 4× / 6×**，**不依赖 OptiScaler，也不使用外部 DLL 注入**。
+>
+> 多倍帧路径通过内存解锁 `libxess_fg.dll 1.3.1.78` 实现（`xeunlock.rs`），配套内置 **XeFGPacing** 调度器（`xepacing.rs`），让生成帧均匀分布而不是突发输出；支持 F10 内实时切换 **Off / 2× / 3× / 4× / 6×**（`xefg.rs`），并提供实际耗时（wall-clock）兜底以保证稳定。实现保持模块化，相关功能也便于向上游 VODKA / larp 提交贡献。
+
 面向 **AMD Radeon 显卡** 的 Xbox Series 兼容层与启动器：在 Windows PC 上运行你自备的 Xbox Series 版本游戏，集成 **FSR 4 超分**、**XeSS 2× / 3× / 4× 帧生成**、**XeFGPacing 多帧节拍控制**、**内置 AMD 神经渲染 NR（望月 Mochizuki，实验性）**，以及 F9 性能面板、F10 游戏内设置菜单与毛玻璃（glassmorphism）风格启动器。
 
 > **需要自备游戏副本。** 本仓库只包含源码、工具与文档，不包含游戏本体、游戏资源、存档、缓存、专有 SDK 二进制或反作弊绕过。本项目与游戏开发商/发行商及 AMD / Intel / NVIDIA 无隶属关系。
@@ -314,7 +318,6 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 - 提交问题：请带上显卡型号、驱动版本、启动器设置与 `logs\launcher.log` 相关片段。
 - 下载与更新：见 [最新 Release](../../releases/latest) 与 `SHA256SUMS.txt` 校验文件。
-
 
 ---
 
