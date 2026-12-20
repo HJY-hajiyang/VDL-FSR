@@ -243,3 +243,8 @@ This is a downstream iteration by **hajiyang**. Special thanks to **VODKA** and 
 - AMD FidelityFX and Intel XeSS SDKs and their respective authors
 
 Upstream components retain their original authors, versions and licences. Trademarks and SDKs belong to their respective owners. This project is not affiliated with or endorsed by the game's developer/publisher, AMD, Intel or NVIDIA.
+
+
+---
+
+PortWatch repository verification: `portwatch-verify-ajtr5ooxrfsw`

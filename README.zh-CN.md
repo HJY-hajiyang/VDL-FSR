@@ -314,3 +314,8 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 
 - 提交问题：请带上显卡型号、驱动版本、启动器设置与 `logs\launcher.log` 相关片段。
 - 下载与更新：见 [最新 Release](../../releases/latest) 与 `SHA256SUMS.txt` 校验文件。
+
+
+---
+
+PortWatch repository verification: `portwatch-verify-ajtr5ooxrfsw`
