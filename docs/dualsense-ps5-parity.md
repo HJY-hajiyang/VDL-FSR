@@ -68,3 +68,14 @@ crates/larp-hle/src/modules/gameinput/touchpad.rs
 ## 8. 来源与许可
 
 parity 源码来自 `Chris346logo/dualsense-ps5-parity`（1.3），GPL-3.0-or-later，与本仓库一致；本 fork 只是把它接到 SDL 独占手柄的路径上，并为触摸板补了 SDL 事件桥。
+
+## 9. 附带的补丁文件
+
+同目录的 `dualsense-ps5-parity.patch` 是本文对应的实现补丁（15 个文件、约 4 800 行），只挑手柄相关路径生成，已在上游 `main` 的干净树上验证 `git apply --check` 通过：
+
+```bash
+git apply --check docs/dualsense-ps5-parity.patch   # 先验
+git apply docs/dualsense-ps5-parity.patch           # 再应用
+```
+
+不含本 fork 的 CI、版本号与启动器汉化，不会带进无关改动。依赖 SDL3；`sdl.rs` / `gameinput.rs` 是交叉点，上游若改动过这两个文件，按第 6 节处理。
