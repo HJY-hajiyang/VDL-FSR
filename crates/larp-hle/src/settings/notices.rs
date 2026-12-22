@@ -58,7 +58,7 @@ fn splash_notice() {
                 "F10 Menu · F11 Neural Rendering · F9 Performance",
             )
             .to_string(),
-            tag: "0.5.0p5".to_string(),
+            tag: "0.6.0".to_string(),
             accent: NoteAccent::Brand,
         },
     );
@@ -177,6 +177,15 @@ fn poll_nr_fault(s: &mut NoticeState) -> bool {
     let text = String::from_utf8_lossy(&buf[..read]);
     text.contains("mochizuki stopped after an error")
         || text.contains("mochizuki stays off for this session")
+}
+
+/// Keeps the F9 status in step with the F10 Neural Rendering switch, which
+/// toggles AMD-NR through the hotkey rather than this module's F11 detector.
+pub(crate) fn set_nr_enabled(on: bool) {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = guard.as_mut() {
+        s.nr_on = on;
+    }
 }
 
 /// Called from every game-input poll (F10 menu open flag included).

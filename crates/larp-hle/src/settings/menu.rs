@@ -678,7 +678,11 @@ fn apply_nr_choice(s: &mut State, row: NrRow, idx: usize) {
             if want { "已开启" } else { "已关闭" },
             if want { "on" } else { "off" },
         );
-        s.menu.note = Some(match super::nr::set_enabled(want) {
+        let result = super::nr::set_enabled(want);
+        if result != super::nr::ToggleResult::Unavailable {
+            super::notices::set_nr_enabled(want);
+        }
+        s.menu.note = Some(match result {
             super::nr::ToggleResult::ChangedNow => {
                 if ui_lang::in_english() {
                     format!("Neural rendering {state} (live).")
@@ -1868,7 +1872,7 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
             match mnk::vehicle_auto_center_mode() {
                 AutoCenterMode::Off => ui_lang::t("关闭", "off"),
                 AutoCenterMode::Auto => ui_lang::t("自动 (1.5秒)", "auto (1.5 s)"),
-                AutoCenterMode::On => ui_lang::t("开启", "on"),
+                AutoCenterMode::On => ui_lang::t("游戏默认", "stock"),
             }
             .to_owned(),
             if crate::vehicle::auto_center_hook_active() {
@@ -1877,8 +1881,8 @@ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'sta
                 ui_lang::t("重启生效", "next start")
             },
             ui_lang::t(
-                "载具跟随镜头：自动（鼠标停顿 1.5 秒）、关闭（从不）、开启（原版）。F8 实时切换。",
-                "The camera follows the vehicle: auto (mouse idle 1.5 s), off (never), on (stock). F8 switches.",
+                "载具跟随镜头：自动（鼠标停顿 1.5 秒）、关闭（从不）、游戏默认（原版）。F8 实时切换。",
+                "The camera follows the vehicle: auto (mouse idle 1.5 s), off (never), stock (game default). F8 switches.",
             ),
         ),
         ControlRow::NativeActions => (
@@ -2048,7 +2052,7 @@ fn show_nr(s: &State) {
         status,
         status_tone,
         keys,
-        version: "0.5.0p5".to_string(),
+        version: "0.6.0".to_string(),
         scroll: scroll_of(top, NR_ROWS.len()),
     });
 }
@@ -2160,7 +2164,7 @@ fn show_controls(s: &State) {
         status,
         status_tone,
         keys,
-        version: "0.5.0p5".to_string(),
+        version: "0.6.0".to_string(),
         scroll: scroll_of(top, list.len()),
     });
 }
@@ -2347,7 +2351,7 @@ fn show(s: &mut State) {
         status,
         status_tone,
         keys,
-        version: "0.5.0p5".to_string(),
+        version: "0.6.0".to_string(),
         scroll: scroll_of(range.start, slots.len()),
     });
 }

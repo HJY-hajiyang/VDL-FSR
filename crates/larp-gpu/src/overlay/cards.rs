@@ -75,6 +75,7 @@ fn perf_bar(card: &PerfCard, look: Look) -> Picture {
     let low_dot = low.map_or(DIM, |l| l.dot);
     let low_colour = if low_value == "-" { DIM } else { TEXT };
     let nr_dot = if card.nr_running { GREEN } else { DIM };
+    let nr_colour = if card.nr_running { GREEN } else { [0xa5, 0xab, 0xb4] };
     // Measure each cluster so the strip hugs its content.
     let hitch = card.lows.get(1);
     let hitch_label = hitch.map_or(String::new(), |l| l.label.clone());
@@ -101,7 +102,7 @@ fn perf_bar(card: &PerfCard, look: Look) -> Picture {
     } else {
         0.0
     };
-    let w_nr = 8.0;
+    let w_nr = 10.0 + tw("NR", 0);
     const PAD: f32 = 14.0;
     const GAP: f32 = 20.0;
     let clusters = [w_fps, w_ms, w_spark, w_low, w_hitch, w_nr];
@@ -185,11 +186,12 @@ fn perf_bar(card: &PerfCard, look: Look) -> Picture {
         label(&mut c, hx, y0, &hitch_value, op(TEXT), 0);
         x += w_hitch;
     }
-    // Neural Rendering: one dot, lit while it runs.
+    // Neural Rendering: dot lit while it runs, with its short label.
     x += GAP;
     sep(&mut c, x - GAP / 2.0);
     c.circle(x + 2.0, h / 2.0, 2.8, rgba([0, 0, 0], 0.5));
     c.circle(x + 2.0, h / 2.0, 2.1, op(nr_dot));
+    label(&mut c, x + 10.0, y0, "NR", op(nr_colour), 0);
     c.into_picture()
 }
 
@@ -440,11 +442,27 @@ fn perf_full(card: &PerfCard, look: Look) -> Picture {
     c.rect(20.0, dy, w - 16.0, dy + 1.0, rgba(WHITE, 0.10));
     // Device section.
     section_head(&mut c, 20.0, layout.device_head, crate::ui_lang::t("设备", "Device"));
+    // Bars start after the widest label (English "Busiest thread" is wider
+    // than the old fixed 74 px column) and end before the widest value.
+    let bar_label_w = card
+        .device
+        .iter()
+        .filter(|r| r.bar.is_some())
+        .map(|r| Canvas::text_width(&r.label, 0))
+        .fold(0.0f32, f32::max);
+    let bar_value_w = card
+        .device
+        .iter()
+        .filter(|r| r.bar.is_some())
+        .map(|r| Canvas::text_width(&r.value, 0))
+        .fold(0.0f32, f32::max);
+    let bar_tx0 = (20.0 + bar_label_w + 10.0).max(74.0);
+    let bar_tx1 = (w - 16.0 - bar_value_w - 10.0).max(bar_tx0 + 60.0).min(w - 16.0);
     for (i, row) in card.device.iter().enumerate() {
         let y = layout.device_y0 + i as f32 * FULL_ROW_H;
         c.text(20.0, y + 2.0, &row.label, op(MUTED), 0);
         if let Some((frac, colour)) = row.bar {
-            let (tx0, tx1) = (74.0, w - 172.0);
+            let (tx0, tx1) = (bar_tx0, bar_tx1);
             let (ty0, ty1) = (y + 8.5, y + 13.5);
             c.round_rect(tx0, ty0, tx1, ty1, 2.5, rgba(WHITE, 0.10));
             let fill = (frac.clamp(0.0, 1.0) * (tx1 - tx0)).max(0.0);
@@ -637,7 +655,7 @@ pub(crate) fn raster_menu(view: &MenuView, look: Look) -> Picture {
     c.text(30.0, 29.0, ">", op(WHITE), 3);
     c.rect(38.0, 46.0, 50.0, 48.5, op(WHITE));
     c.text(66.0, 20.0, "VDL-FSR", op(TEXT), 3);
-    c.text(66.0, 44.0, "AMD UI · 0.5.0p5", op(DIM), 2);
+    c.text(66.0, 44.0, "AMD UI · 0.6.0", op(DIM), 2);
     // GAME badge and caption.
     let game = "GAME";
     let gw = Canvas::text_width(game, 2) + 12.0;
