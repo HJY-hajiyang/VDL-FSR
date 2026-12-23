@@ -251,6 +251,12 @@ pub(crate) const FAST_FP: u32 = 512;
 /// only where a class check, an ordered or unordered compare, or a strict
 /// output can read the product (its backward cone), and take the host
 /// multiply elsewhere as programs without a check do.
+///
+/// Off in 0.6.0p1: taking the host multiply turns the exact legacy product's
+/// `+0` (`0 * -x`) into `-0`, and the cone does not see every use where the
+/// sign of zero is observable (reciprocal/rsqrt, or the value stored for
+/// another pass). On an RX 9070 that left dark soft smears beside wires and
+/// poles in the GI output. `LARP_SHADER_OPT` cannot turn it back on.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -339,7 +345,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
     parsed.map_or(all, |n| n & all)
 }
 

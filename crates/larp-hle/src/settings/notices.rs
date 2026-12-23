@@ -58,7 +58,7 @@ fn splash_notice() {
                 "F10 Menu · F11 Neural Rendering · F9 Performance",
             )
             .to_string(),
-            tag: "0.6.0".to_string(),
+            tag: "0.6.1".to_string(),
             accent: NoteAccent::Brand,
         },
     );
@@ -194,6 +194,7 @@ pub(crate) fn tick(menu_open: bool) {
     let now = Instant::now();
 
     if guard.is_none() {
+        super::nr::ensure_defaults();
         let mut hide = [None; 3];
         hide[HIDE_BOTTOM_LEFT] = Some(now + Duration::from_millis(4800));
         let exe_dir = std::env::current_exe()
