@@ -118,7 +118,7 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::MenuScale => Some("100%"),
-            Target::PanelScale => Some("100%"),
+            Target::PanelScale => Some("85%"),
             Target::FontSize => None,
         }
     }
@@ -363,7 +363,6 @@ const PANEL_SCALES: &[Choice] = &[
 const MENU_SCALES: &[Choice] = &[
     c("50%", 0.50),
     c("75%", 0.75),
-    c("85%", 0.85),
     c("100%", 1.0),
     c("125%", 1.25),
     c("150%", 1.50),
@@ -539,9 +538,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "AMD FSR or Intel XeSS Frame Generation inserts generated frames between the title's frames (2×, 3×, 4×; 6× is an experimental XeSS-only rate). 3×, 4× and 6× need Intel XeSS (FSR is limited to 2×). Needs upscaling by the layer.",
+        about: "AMD FSR or Intel XeSS Frame Generation inserts generated frames between the title's frames (2×, 3× or 4×). 3× and 4× need Intel XeSS (FSR is limited to 2×). Needs upscaling by the layer.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("6x", 5.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -549,7 +548,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "AMD FSR4 frame generation (RX 9000 series only, up to 2×), or Intel XeSS (RX 7000 and older, and an alternative on RX 9000; takes effect at the next start, needs libxess_fg.dll and libxell.dll in xess\\; supports 2×, 3× and 4×, and an experimental 6×, with the supported libxess_fg build). RX 7000 and older do not support FSR4 frame generation, and FSR3 frame generation has compatibility issues, so XeSS is selected there.",
+        about: "AMD FSR4 frame generation (RX 9000 series only, up to 2×), or Intel XeSS (RX 7000 and older, and an alternative on RX 9000; takes effect at the next start, needs libxess_fg.dll and libxell.dll in xess\\; supports 2×, 3× and 4× with the supported libxess_fg build). RX 7000 and older do not support FSR4 frame generation, and FSR3 frame generation has compatibility issues, so XeSS is selected there.",
         target: Target::FrameGenerator,
         choices: &[c("fsr4", 2.0), c("xess", 3.0)],
         when: When::Start("the frame generation swap chain is made once, at start"),
@@ -989,7 +988,7 @@ mod tests {
         let def = SETTINGS.iter().find(|s| s.key == "panel_scale").unwrap();
         assert_eq!(def.page, Page::Picture);
         assert_eq!(def.target, Target::PanelScale);
-        assert_eq!(def.target.layer_default(), Some("100%"));
+        assert_eq!(def.target.layer_default(), Some("85%"));
         assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
         assert_eq!(def.when, When::Now);
         assert_eq!(def.env, Some("LARP_PANEL_SCALE"));

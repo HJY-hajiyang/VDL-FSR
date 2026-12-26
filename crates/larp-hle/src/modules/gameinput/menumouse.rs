@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-use super::{A, B, DOWN, KeyState, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
+use super::{A, B, DOWN, LEFT_SHOULDER, PadState, RIGHT_SHOULDER, UP, X};
 
 /// What the mouse is for now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,6 +87,39 @@ pub fn set_map_cursor_active(on: bool) {
     MAP_CURSOR_ACTIVE.store(on, Ordering::Relaxed);
 }
 
+/// A world-map pan from the DualSense touchpad (normalized screen
+/// coordinates, right and down), as a drag the map reader takes.
+pub(crate) fn push_touch_drag(dx: f32, dy: f32) {
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    set_map_cursor_active(true);
+    let mut drag = lock(&DRAG);
+    let (prev, cur) = drag
+        .as_ref()
+        .map_or(([0.0, 0.0], [0.0, 0.0]), |d| (d.prev_norm, d.cur_norm));
+    let cur_norm = [
+        (cur[0] + dx).clamp(0.0, 1.0),
+        (cur[1] + dy).clamp(0.0, 1.0),
+    ];
+    *drag = Some(DragStep {
+        prev_norm: prev,
+        cur_norm,
+        dx_px: (dx * 1920.0).round() as i32,
+        dy_px: (dy * 1080.0).round() as i32,
+    });
+}
+
+/// A world-map zoom step from the DualSense touchpad's two fingers
+/// (`WM_MOUSEWHEEL` units), when the map reads the wheel.
+pub(crate) fn push_zoom_wheel(delta: i32) {
+    if delta == 0 || !crate::mouselook::map_zoom_hooked() {
+        return;
+    }
+    set_map_cursor_active(true);
+    ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
+}
+
 /// The wheel's delta on the map since it was last taken (positive: in).
 pub fn take_zoom_wheel() -> i32 {
     ZOOM_WHEEL.swap(0, Ordering::AcqRel)
@@ -105,8 +138,6 @@ fn clear_map_inputs() {
 /// Discard any gesture interrupted by focus loss or the F10 overlay.
 pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
-    // A hover waiting for the title's next frame belongs to the old menu.
-    HOVER_TAKEN.store(HOVER_SEQ.load(Ordering::Acquire), Ordering::Release);
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller
@@ -121,17 +152,6 @@ pub(crate) fn on_pad_activity() {
     let mode = ui.mode;
     *ui = Ui { mode, ..Default::default() };
     *lock(&DRAG) = None;
-}
-
-/// A newly pressed key takes navigation back from the mouse. Check the UI
-/// only on a keyboard edge, never for a held key or a bound mouse button.
-pub(super) fn on_keys(keys: &[KeyState], previous: &[KeyState], mode: impl FnOnce() -> UiMode) {
-    let pressed = keys.iter().any(|key| {
-        !matches!(key.virtual_key, 1..=6) && !previous.iter().any(|old| old.virtual_key == key.virtual_key)
-    });
-    if pressed && mode() != UiMode::None {
-        on_pad_activity();
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -518,51 +538,8 @@ mod tests {
         }
     }
 
-    // These tests exercise the shared window and poll state.
-    static CURSOR_TEST: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn keyboard_recovers_map_cursor_only_on_a_new_press() {
-        let _guard = lock(&CURSOR_TEST);
-        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
-        let move_mouse = || {
-            for x in [100, 110] {
-                window_message(UiMode::Map, std::ptr::null_mut(), wm::WM_MOUSEMOVE, 0, x);
-            }
-            assert!(map_cursor_active());
-        };
-        move_mouse();
-        ZOOM_WHEEL.store(120, Ordering::Relaxed);
-        let down = key(0x28);
-        on_keys(&[down], &[], || UiMode::Map);
-        assert!(!map_cursor_active());
-        assert_eq!(take_zoom_wheel(), 0);
-
-        move_mouse();
-        on_keys(&[down], &[down], || UiMode::Map);
-        assert!(map_cursor_active());
-        on_keys(&[down, key(b'W')], &[down], || UiMode::Map);
-        assert!(!map_cursor_active());
-        cancel();
-    }
-
-    #[test]
-    fn mouse_buttons_and_f10_navigation_leave_map_input_alone() {
-        let _guard = lock(&CURSOR_TEST);
-        let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
-        set_map_cursor_active(true);
-        on_keys(&[1, 2, 4, 5, 6].map(key), &[], || UiMode::Map);
-        assert!(map_cursor_active());
-        // The world and the F10 overlay both report UiMode::None.
-        on_keys(&[key(0x28)], &[], || UiMode::None);
-        assert!(map_cursor_active());
-        on_keys(&[key(1), key(0x28)], &[], || UiMode::Menu);
-        assert!(!map_cursor_active());
-    }
-
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
-        let _guard = lock(&CURSOR_TEST);
         let mut ui = Ui::default();
         assert!(!ui.note_move_xy(500, 300));
         assert!(!ui.note_move_xy(500, 300));
