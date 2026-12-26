@@ -1,0 +1,4772 @@
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 7abacb0..1c73ace 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -51,6 +51,16 @@ mod script;
+ mod sdl;
+ mod stats;
+ 
++/// The title build the DualSense hooks' addresses are for (Xbox Series
++/// master, 1.0.2.1).
++#[cfg(windows)]
++pub(crate) const DUALSENSE_BUILD: &str =
++    "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
++
++/// DualSense PS5 Parity 1.3（Chris346logo/dualsense-ps5-parity）原样搬入的模块。
++#[cfg(windows)]
++pub(crate) mod dualsense;
++
+ /// The documented errors.
+ pub const DEVICE_DISCONNECTED: HRESULT = 0x838A_0001_u32 as i32;
+ pub const DEVICE_NOT_FOUND: HRESULT = 0x838A_0002_u32 as i32;
+@@ -190,15 +200,23 @@ pub fn xinput_connected() -> bool {
+     }
+ }
+ 
+-/// Installs the DualSense adaptive-trigger, R2 vehicle notch, PS5 rumble curve,
+-/// dynamic light bar and USB PadHaptics hooks (ported from larpcity/larp
+-/// #1525/#1380/#1672). Call once the title is mapped, before it runs.
+-pub fn install_dualsense_triggers() {
++/// Kept for the runner's call order. The pad's work moved to `dualsense`
++/// ([`install_dualsense_audio`]): SDL owns the pad and `dualsense` writes
++/// its triggers, light bar, motors, haptics, speaker and engine haptics.
++/// This fork's own HID hooks (`playstation::install_hook`, `ps5_trigger`,
++/// `vehicle_notch`, `vehicle_limiter`, `haptics`) are not installed.
++pub fn install_dualsense_triggers() {}
++
++/// Full DualSense PS5 Parity 1.3 (`dualsense`): trigger effects and light
++/// bar, the R2 notch, the adaptive speed limiter, PS5 motor levels, haptics
++/// at the PS5's gain and band limit, the pad's speaker, and the car's engine
++/// haptics. Requires SDL to own the pad (`sdl`). Call once the title is
++/// mapped, before it runs.
++pub fn install_dualsense_audio(blake3_hex: &str, base: usize) {
+     #[cfg(windows)]
+-    {
+-        playstation::install_hook();
+-        haptics::install();
+-    }
++    dualsense::install(blake3_hex, base);
++    #[cfg(not(windows))]
++    let _ = (blake3_hex, base);
+ }
+ 
+ /// Stops rumble and releases DualSense adaptive triggers on all open
+@@ -219,6 +237,7 @@ pub fn stop_playstation_rumble() -> bool {
+ pub fn shutdown() {
+     #[cfg(windows)]
+     {
++        dualsense::release();
+         haptics::stop();
+         playstation::stop_rumble();
+     }
+@@ -307,6 +326,12 @@ trait Source: Send {
+     fn pad_is_playstation(&self, _slot: usize) -> bool {
+         false
+     }
++    /// The slot's touchpad since the last call, when it changed: the
++    /// fingers' points (normalized, right and down) and whether its click is
++    /// down. `None` where the source gives none (XInput knows no touchpad).
++    fn touchpad(&mut self, _slot: usize) -> Option<(touchpad::TouchFrame, bool)> {
++        None
++    }
+     /// Overlay the script after sampling host activity. Report its own B even during overlap.
+     fn apply_script(&mut self, _slot_zero: &mut Option<PadState>) -> bool {
+         false
+@@ -1583,6 +1608,8 @@ pub struct Hub {
+     /// Newest pending motor request, packed by [`Feedback::motors`].
+     rumble: AtomicU64,
+     state: Mutex<State>,
++    /// A gesture's state per slot: the touchpad's fingers from poll to poll.
++    touchpads: Mutex<[touchpad::TouchpadTracker; PADS]>,
+     /// A device callback returned.
+     returned: Condvar,
+ }
+@@ -1623,6 +1650,7 @@ impl Hub {
+                 pending: Vec::new(),
+                 running: Vec::new(),
+             }),
++            touchpads: Mutex::new(std::array::from_fn(|_| touchpad::TouchpadTracker::new())),
+             returned: Condvar::new(),
+         }));
+         // SAFETY: just allocated and never freed; nothing else sees it yet.
+@@ -1690,11 +1718,40 @@ impl Hub {
+         lock(&self.state)
+     }
+ 
++    /// Feeds the slots' touchpads what the source gave, and takes what the
++    /// gestures mean: the map's pan and pinch, and a virtual D-pad pulse.
++    fn touchpads(&self, touch: &[Option<(touchpad::TouchFrame, bool)>; PADS]) -> u32 {
++        let mode = touchpad::mode();
++        if mode == touchpad::TouchpadMode::Off {
++            return 0;
++        }
++        let map_open = crate::mouselook::map_active();
++        let settings_open = f10_open();
++        let now = Instant::now();
++        let mut trackers = lock(&self.touchpads);
++        let mut pulse = 0;
++        for (slot, touch) in touch.iter().enumerate() {
++            let Some(&(frame, clicked)) = touch.as_ref() else {
++                continue;
++            };
++            let packets = touchpad::packets_of(frame);
++            let out = trackers[slot].update(mode, &packets, clicked, map_open, settings_open, now);
++            if out.map_pan != [0.0, 0.0] {
++                menumouse::push_touch_drag(out.map_pan[0], out.map_pan[1]);
++            }
++            if out.map_zoom != 0 {
++                menumouse::push_zoom_wheel(out.map_zoom);
++            }
++            pulse |= out.pulse_buttons;
++        }
++        pulse
++    }
++
+     /// Reads the host once; device callbacks run on the calling thread.
+     fn poll(&self, auto: &mut AutoHid, reports: &mut Vec<(u64, PadState)>) {
+         stats::poll_begins();
+         let mode = playstation::mode();
+-        let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
++        let (mut pads, host_ids, ps_slots, keys, scripted, script_b, touch) = {
+             let asked = Instant::now();
+             let mut source = lock(&self.source);
+             let wait = asked.elapsed();
+@@ -1706,9 +1763,16 @@ impl Hub {
+             let script_b = source.apply_script(&mut scripted);
+             let typed = Instant::now();
+             let keys = source.keys();
++            let touch: [_; PADS] = std::array::from_fn(|slot| source.touchpad(slot));
+             stats::poll_host(wait, typed.elapsed());
+-            (pads, host_ids, ps_slots, keys, scripted, script_b)
++            (pads, host_ids, ps_slots, keys, scripted, script_b, touch)
+         };
++        let touch_pulse = self.touchpads(&touch);
++        if touch_pulse != 0 {
++            for pad in pads.iter_mut().flatten() {
++                pad.buttons |= touch_pulse;
++            }
++        }
+         auto.sample_into(mode, &pads, &ps_slots, reports, playstation::pads_into);
+         {
+             let mut targets = lock(&self.motor_targets);
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/haptics.rs b/crates/larp-hle/src/modules/gameinput/dualsense/haptics.rs
+new file mode 100644
+index 0000000..45f56e7
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/haptics.rs
+@@ -0,0 +1,927 @@
++//! The title's haptic sounds on the DualSense's actuators, as the PS5
++//! sends them.
++//!
++//! Sounds meant for the pad's actuators go to the title's `PadHaptics` mix
++//! group: a software submix with, per channel, 256 floats each mixer frame
++//! (buffer pointers at group+0x670, channel count at group+0x7d0). The PS5
++//! build hands that stereo submix, clamped to -1..1, to its pad's vibration
++//! port. The Xbox build makes the same group but gives it no output.
++//!
++//! - The gain: the title's audio settings give the group `Haptics_PS5_Gain`
++//!   (+20 dB) on the PS5 and `Haptics_XBOX_Gain` (0 dB) on the Xbox; the
++//!   read of the Xbox name is pointed at the PS5's.
++//! - The samples: a hook in front of the mixer's per-group output step
++//!   (`0x144e59960`, on the title's mixer thread) copies the group's two
++//!   channels each frame; a thread of ours plays them on channels 3 and 4
++//!   (the actuators) of the pad's 4-channel USB audio endpoint through
++//!   WASAPI. The same step gives the PS5's `Pad` group to the speaker
++//!   (`speaker`), played on channel 2 of the same endpoint; channel 1 stays
++//!   silent.
++//! - What the actuators get: the DualSense runs its actuators from 3 kHz
++//!   samples and takes every 16th sample of the 48 kHz USB stream without
++//!   filtering it first (DS5Dongle's measurement: tones above 1.5 kHz fold
++//!   back below it). The PS5 sends the pad 3 kHz samples, which hold
++//!   nothing above 1.5 kHz. So each channel is clamped and low-passed below
++//!   1.5 kHz ([`Band`]), at full resolution: nothing folds into what the pad
++//!   plays, and the quietest texture (road surfaces) is kept whole.
++
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{LazyLock, Mutex};
++
++use super::super::lock;
++
++/// The mixer's per-group output step, and its first instructions (`push
++/// rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`).
++const OUTPUT_STEP: usize = 0x4e5_9960;
++const OUTPUT_ENTRY: [u8; 17] = [
++    0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00,
++    0x00,
++];
++/// The mix group manager (a pointer) and the `PadHaptics` group's index (a
++/// u16 of the audio engine object at 0x14aa31d00).
++pub(super) const MANAGER: usize = 0xa92_4088;
++const PAD_HAPTICS: usize = 0xaa3_6944;
++/// In the manager: the group count (u32) and the groups (a pointer).
++pub(super) const GROUP_COUNT: usize = 0x14;
++pub(super) const GROUPS: usize = 0x18;
++pub(super) const GROUP_SIZE: usize = 0x820;
++/// In a group: the channel buffers and the channel count.
++pub(super) const GROUP_BUFFERS: usize = 0x670;
++pub(super) const GROUP_CHANNELS: usize = 0x7d0;
++/// Samples per channel in a mixer frame.
++pub(super) const FRAME: usize = 256;
++
++/// `mov edx, joaat("Haptics_XBOX_Gain")` in the audio settings'
++/// registration (`0x145ad0dd4`), and the same with the PS5 build's
++/// `Haptics_PS5_Gain`.
++const GAIN_NAME: usize = 0x5ad_0dd4;
++const XBOX_GAIN: [u8; 5] = [0xba, 0x1b, 0x18, 0x13, 0xf6];
++const PS5_GAIN: [u8; 5] = [0xba, 0x79, 0xf1, 0x2a, 0xe4];
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++static HOOKED: AtomicBool = AtomicBool::new(false);
++
++/// Stereo frames from the mixer to the player.
++static RING: Mutex<VecDeque<[f32; 2]>> = Mutex::new(VecDeque::new());
++/// The most frames kept waiting (50 ms); older ones are dropped.
++const BACKLOG: usize = 2400;
++
++/// Points the gain's read at the PS5's name and hooks the output step.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    // SAFETY: the caller's; mapped code.
++    let name = unsafe { std::ptr::read_unaligned((base + GAIN_NAME) as *const [u8; 5]) };
++    if name != PS5_GAIN {
++        // SAFETY: the caller's; compared first.
++        unsafe { larp_loader::patch(base + GAIN_NAME, &XBOX_GAIN, &PS5_GAIN) }
++            .map_err(|e| format!("the PS5 gain: {e}"))?;
++    }
++    BASE.store(base, Ordering::Release);
++    // SAFETY: the caller's; the entry is whole, position-independent
++    // instructions, compared first.
++    unsafe {
++        larp_loader::detour(
++            base + OUTPUT_STEP,
++            &OUTPUT_ENTRY,
++            &[],
++            output_step as *const () as usize,
++            &ORIGINAL,
++        )
++    }
++    .map_err(|e| format!("the mixer's output step: {e}"))?;
++    HOOKED.store(true, Ordering::Release);
++    Ok(())
++}
++
++/// The `PadHaptics` group, once the title has made it.
++///
++/// # Safety
++/// The title image is mapped at `base`.
++unsafe fn pad_haptics(base: usize) -> Option<usize> {
++    // SAFETY: the image's globals; the manager and its groups live while
++    // its mixer runs.
++    unsafe {
++        let manager = std::ptr::read_volatile((base + MANAGER) as *const usize);
++        if manager == 0 {
++            return None;
++        }
++        let id = std::ptr::read_volatile((base + PAD_HAPTICS) as *const u16);
++        let count = std::ptr::read_volatile((manager + GROUP_COUNT) as *const u32);
++        let groups = std::ptr::read_volatile((manager + GROUPS) as *const usize);
++        (id != 0xffff && u32::from(id) < count && groups != 0)
++            .then(|| groups + usize::from(id) * GROUP_SIZE)
++    }
++}
++
++/// In front of the output step: the `PadHaptics` group's frame into the
++/// ring, and the `Pad` group's into the speaker's, then the step as it was.
++extern "system" fn output_step(group: usize) -> usize {
++    if super::active() && PLAYING.load(Ordering::Relaxed) {
++        // SAFETY: the title's group, on its mixer thread, after its mix.
++        unsafe {
++            if pad_haptics(BASE.load(Ordering::Relaxed)) == Some(group) {
++                take(group);
++            } else if super::speaker::is_pad(group) {
++                super::speaker::take(group);
++            }
++        }
++    }
++    // SAFETY: the step as it was, with its argument.
++    let original: extern "system" fn(usize) -> usize =
++        unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
++    original(group)
++}
++
++/// Copies the group's frame (its first two channels; one is played on
++/// both) into the ring.
++///
++/// # Safety
++/// `group` is the `PadHaptics` group, in its output step.
++unsafe fn take(group: usize) {
++    // SAFETY: the group's fields; each buffer holds FRAME floats.
++    unsafe {
++        let channels = std::ptr::read_volatile((group + GROUP_CHANNELS) as *const u32);
++        if channels == 0 {
++            return;
++        }
++        let buffers = (group + GROUP_BUFFERS) as *const *const f32;
++        let left = *buffers;
++        let right = if channels >= 2 { *buffers.add(1) } else { left };
++        if left.is_null() || right.is_null() {
++            return;
++        }
++        let left = std::slice::from_raw_parts(left, FRAME);
++        let right = std::slice::from_raw_parts(right, FRAME);
++        if super::logging() {
++            stats::input(left, right);
++        }
++        let mut ring = lock(&RING);
++        ring.extend(left.iter().zip(right).map(|(&l, &r)| [l, r]));
++        let over = ring.len().saturating_sub(BACKLOG);
++        if over > 0 {
++            ring.drain(..over);
++            stats::DROPPED.fetch_add(over as u64, Ordering::Relaxed);
++        }
++    }
++}
++
++/// Filter length: a Kaiser-windowed sinc (beta 5) cut at 1.3 kHz, 385 taps
++/// at 48 kHz (4 ms delay). Flat to 1.1 kHz (-1.2 dB at 1.2 kHz), and at
++/// least 53 dB down from 1.5 kHz on, where the pad's 3 kHz would fold it.
++const TAPS: usize = 385;
++const CUTOFF_HZ: f64 = 1300.0;
++const BETA: f64 = 5.0;
++/// 48 kHz to the pad's 3 kHz.
++#[cfg(test)]
++const STEP: usize = 16;
++const RATE: u32 = 48_000;
++
++static FILTER: LazyLock<[f32; TAPS]> = LazyLock::new(|| {
++    // The zeroth-order modified Bessel function of the first kind.
++    let i0 = |x: f64| {
++        let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
++        while term > 1e-12 * sum {
++            term *= (x / (2.0 * k)).powi(2);
++            sum += term;
++            k += 1.0;
++        }
++        sum
++    };
++    let middle = (TAPS - 1) as f64 / 2.0;
++    let cut = 2.0 * CUTOFF_HZ / f64::from(RATE);
++    let taps: Vec<f64> = (0..TAPS)
++        .map(|n| {
++            let m = n as f64 - middle;
++            let sinc = if m == 0.0 {
++                1.0
++            } else {
++                (std::f64::consts::PI * cut * m).sin() / (std::f64::consts::PI * cut * m)
++            };
++            let r = m / middle;
++            sinc * i0(BETA * (1.0 - r * r).sqrt()) / i0(BETA)
++        })
++        .collect();
++    let sum: f64 = taps.iter().sum();
++    std::array::from_fn(|n| (taps[n] / sum) as f32)
++});
++
++/// One stream's way to the pad: per channel, clamped to -1..1 and
++/// low-passed.
++pub(super) struct Band {
++    /// Each channel's last [`TAPS`] samples, twice over (a window is then
++    /// one slice, oldest first).
++    history: Box<[[f32; 2 * TAPS]; 2]>,
++    at: usize,
++}
++
++impl Band {
++    pub(super) fn new() -> Band {
++        Band {
++            history: Box::new([[0.0; 2 * TAPS]; 2]),
++            at: 0,
++        }
++    }
++
++    /// The pad's sample for the next stream frame.
++    pub(super) fn push(&mut self, frame: [f32; 2]) -> [f32; 2] {
++        for (history, x) in self.history.iter_mut().zip(frame) {
++            let x = if x.is_finite() {
++                x.clamp(-1.0, 1.0)
++            } else {
++                0.0
++            };
++            history[self.at] = x;
++            history[self.at + TAPS] = x;
++        }
++        self.at = (self.at + 1) % TAPS;
++        let at = self.at;
++        self.history
++            .each_ref()
++            .map(|history| dot(&history[at..at + TAPS], &FILTER[..]).clamp(-1.0, 1.0))
++    }
++
++    pub(super) fn reset(&mut self) {
++        *self = Band::new();
++    }
++}
++
++/// `a . b`, in eight lanes (vectorised).
++fn dot(a: &[f32], b: &[f32]) -> f32 {
++    let mut lanes = [0f32; 8];
++    let (a8, b8) = (a.chunks_exact(8), b.chunks_exact(8));
++    let tail: f32 = a8
++        .remainder()
++        .iter()
++        .zip(b8.remainder())
++        .map(|(x, y)| x * y)
++        .sum();
++    for (x, y) in a8.zip(b8) {
++        for i in 0..8 {
++            lanes[i] += x[i] * y[i];
++        }
++    }
++    lanes.iter().sum::<f32>() + tail
++}
++
++/// Whether the player has the pad's endpoint open: the mixer hook only
++/// copies frames then.
++static PLAYING: AtomicBool = AtomicBool::new(false);
++static STARTED: AtomicBool = AtomicBool::new(false);
++
++/// Starts the player, once, if the hook is in.
++pub(super) fn start() {
++    if !HOOKED.load(Ordering::Acquire) || STARTED.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    if let Err(e) = std::thread::Builder::new()
++        .name("dualsense haptics".into())
++        .spawn(player::run)
++    {
++        tracing::warn!("DualSense: haptics: the player did not start: {e}");
++    }
++}
++
++/// `LARP_DS_LOG`: the haptics stream's numbers.
++mod stats {
++    use super::{AtomicU32, AtomicU64, Ordering};
++
++    pub(super) static IN_FRAMES: AtomicU64 = AtomicU64::new(0);
++    pub(super) static CLIPPED: AtomicU64 = AtomicU64::new(0);
++    /// The input's peak, as f32 bits (positive floats order as their bits).
++    pub(super) static PEAK: AtomicU32 = AtomicU32::new(0);
++    pub(super) static DROPPED: AtomicU64 = AtomicU64::new(0);
++    pub(super) static PLAYED: AtomicU64 = AtomicU64::new(0);
++    pub(super) static STARTS: AtomicU64 = AtomicU64::new(0);
++    /// The input's sum of squares (of both channels), as f64 bits.
++    pub(super) static SQUARES: AtomicU64 = AtomicU64::new(0);
++    /// Frames written to the recording so far (`LARP_DS_RECORD`).
++    pub(super) static RECORDED: AtomicU64 = AtomicU64::new(0);
++
++    /// A mixer frame's two channels.
++    pub(super) fn input(left: &[f32], right: &[f32]) {
++        let (mut peak, mut clipped, mut squares) = (0f32, 0u64, 0f64);
++        for (l, r) in left.iter().zip(right) {
++            squares += f64::from(l * l + r * r) / 2.0;
++            let p = l.abs().max(r.abs());
++            clipped += u64::from(p > 1.0);
++            if p.is_finite() {
++                peak = peak.max(p);
++            }
++        }
++        IN_FRAMES.fetch_add(left.len() as u64, Ordering::Relaxed);
++        CLIPPED.fetch_add(clipped, Ordering::Relaxed);
++        PEAK.fetch_max(peak.to_bits(), Ordering::Relaxed);
++        let _ = SQUARES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
++            Some((f64::from_bits(s) + squares).to_bits())
++        });
++    }
++}
++
++/// `LARP_DS_LOG=1`: four times a second, while anything goes to the pad,
++/// what went: the throttle (R2), whether the PS5's notch and speed limiter
++/// held, the limiter's target speed then (with its kill switch) and the
++/// frames its re-arm time held it off, the triggers and the light bar the
++/// title last asked for, the haptics before the clamp, the speaker (whether
++/// selector 6 plays there, what came from `Pad` and what was played), the
++/// motor bytes and reports, and the Xbox rumble tracks dropped (with their
++/// strongest level).
++pub(super) fn trace() {
++    let (reports, heavy, light) = super::stats::take();
++    let frames = stats::IN_FRAMES.swap(0, Ordering::Relaxed);
++    let clipped = stats::CLIPPED.swap(0, Ordering::Relaxed);
++    let peak = f32::from_bits(stats::PEAK.swap(0, Ordering::Relaxed));
++    let squares = f64::from_bits(stats::SQUARES.swap(0, Ordering::Relaxed));
++    let (tracks, track_max) = super::rumble::tracks_dropped();
++    let (played, dropped) = (
++        stats::PLAYED.swap(0, Ordering::Relaxed),
++        stats::DROPPED.swap(0, Ordering::Relaxed),
++    );
++    let sounds = stats::STARTS.swap(0, Ordering::Relaxed);
++    let (spoken, spoken_peak, said, unsaid) = super::speaker::stats::take();
++    if frames == 0 && reports == 0 && tracks == 0 && spoken == 0 {
++        return;
++    }
++    let db = |v: f64| format!("{:.1}", 10.0 * v.max(1e-12).log10());
++    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
++    let (throttle, notch) = super::notch::state();
++    let (limiter, target, kill_switch, rearming) = super::limiter::state();
++    let title = *lock(&super::TITLE);
++    tracing::info!(
++        r2 = format_args!("{throttle:.2}"),
++        notch,
++        limiter,
++        target_mps = %target.map_or("none".into(), |t| format!("{t:.1}")),
++        kill_switch,
++        rearm_frames = rearming,
++        l2_effect = %hex(&title.left),
++        r2_effect = %hex(&title.right),
++        lightbar = %title.lightbar.map_or("off".into(), |c| hex(&c)),
++        haptics_rms_db = %db(squares / frames.max(1) as f64),
++        haptics_peak_db = %db(f64::from(peak * peak)),
++        clipped_percent = format_args!("{:.1}", 100.0 * clipped as f64 / frames.max(1) as f64),
++        speaker = super::speaker::routed(),
++        speaker_in = spoken,
++        speaker_peak_db = %db(f64::from(spoken_peak * spoken_peak)),
++        speaker_played = said,
++        speaker_dropped = unsaid,
++        reports,
++        heavy,
++        light,
++        tracks_dropped = tracks,
++        track_max = format_args!("{track_max:.3}"),
++        played,
++        sounds,
++        dropped,
++        recorded = stats::RECORDED.load(Ordering::Relaxed),
++        "DualSense trace"
++    );
++    super::watch::trace();
++}
++
++/// `LARP_DS_RECORD=1`: the first six minutes of haptics, from the first
++/// sound, to `dualsense_haptics.wav` in the working folder (48 kHz, 32-bit
++/// float): channels 1-2 what the actuators get, 3-4 the title's samples
++/// clamped, before [`Band`]. Every mixer frame is kept, silent ones too, so
++/// the file's time runs with the game's; the trace's `recorded` places each
++/// trace line in it.
++struct Recorder {
++    file: std::io::BufWriter<std::fs::File>,
++    left: u32,
++}
++
++impl Recorder {
++    const FRAMES: u32 = 360 * RATE;
++    const NAME: &str = "dualsense_haptics.wav";
++
++    fn create() -> Option<Recorder> {
++        use std::io::Write;
++        if !std::env::var("LARP_DS_RECORD").is_ok_and(|v| v.trim() == "1") {
++            return None;
++        }
++        let data = Self::FRAMES * 16;
++        let mut header = Vec::with_capacity(44);
++        header.extend_from_slice(b"RIFF");
++        header.extend_from_slice(&(36 + data).to_le_bytes());
++        header.extend_from_slice(b"WAVEfmt ");
++        header.extend_from_slice(&16u32.to_le_bytes());
++        header.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
++        header.extend_from_slice(&4u16.to_le_bytes());
++        header.extend_from_slice(&RATE.to_le_bytes());
++        header.extend_from_slice(&(RATE * 16).to_le_bytes());
++        header.extend_from_slice(&16u16.to_le_bytes());
++        header.extend_from_slice(&32u16.to_le_bytes());
++        header.extend_from_slice(b"data");
++        header.extend_from_slice(&data.to_le_bytes());
++        let made = std::fs::File::create(Self::NAME).and_then(|file| {
++            let mut file = std::io::BufWriter::new(file);
++            file.write_all(&header)?;
++            Ok(file)
++        });
++        match made {
++            Ok(file) => {
++                tracing::info!(
++                    "DualSense: haptics: recording the first six minutes of haptics to {}",
++                    Self::NAME
++                );
++                Some(Recorder {
++                    file,
++                    left: Self::FRAMES,
++                })
++            }
++            Err(e) => {
++                tracing::warn!("DualSense: haptics: no recording ({}: {e})", Self::NAME);
++                None
++            }
++        }
++    }
++
++    /// Adds a frame; false once the minute is done.
++    fn push(&mut self, sent: [f32; 2], clamped: [f32; 2]) -> bool {
++        use std::io::Write;
++        if self.left == 0 {
++            return false;
++        }
++        self.left -= 1;
++        stats::RECORDED.fetch_add(1, Ordering::Relaxed);
++        let mut bytes = [0u8; 16];
++        for (chunk, v) in bytes
++            .chunks_exact_mut(4)
++            .zip([sent[0], sent[1], clamped[0], clamped[1]])
++        {
++            chunk.copy_from_slice(&v.to_le_bytes());
++        }
++        if self.file.write_all(&bytes).is_err() {
++            self.left = 0;
++        }
++        if self.left == 0 {
++            let _ = self.file.flush();
++            tracing::info!("DualSense: haptics: recording done ({})", Self::NAME);
++        }
++        self.left > 0
++    }
++}
++
++/// Plays the ring on the pad's audio endpoint.
++mod player {
++    use std::sync::atomic::Ordering;
++    use std::time::{Duration, Instant};
++
++    use windows::Win32::Foundation::PROPERTYKEY;
++    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
++    use windows::Win32::Media::Audio::{
++        AUDCLNT_SHAREMODE_SHARED, DEVICE_STATE_ACTIVE, IAudioClient, IAudioRenderClient, IMMDevice,
++        IMMDeviceEnumerator, MMDeviceEnumerator, eRender,
++    };
++    use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
++    use windows::Win32::System::Com::{
++        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
++        STGM_READ,
++    };
++    use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
++    use windows::core::GUID;
++
++    use super::super::super::lock;
++    use super::super::speaker;
++    use super::{Band, PLAYING, RATE, RING, Recorder, stats};
++
++    /// `PKEY_Device_FriendlyName`.
++    const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
++        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
++        pid: 14,
++    };
++    /// `PKEY_AudioEndpoint_Disable_SysFx`: 0 when Windows' audio
++    /// enhancements are on for the device.
++    const DISABLE_SYSFX: PROPERTYKEY = PROPERTYKEY {
++        fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
++        pid: 5,
++    };
++    /// The buffer asked of WASAPI (100 ns units).
++    const BUFFER_HNS: i64 = 400_000;
++    /// A sound starts playing once this much of it is queued (16 ms; the
++    /// mixer's frames come in bursts, and the endpoint's queue rides them
++    /// out), or its first frame has waited as long (a shorter sound).
++    const START: usize = 768;
++    const START_WAIT: Duration = Duration::from_millis(16);
++    /// The endpoint is kept at most this full (24 ms).
++    const TARGET: u32 = 1152;
++    /// More than this queued in all (60 ms: the mixer's clock well ahead of
++    /// the pad's) goes back to [`START`], the oldest frames dropped.
++    const MOST: usize = 2880;
++    /// Once the queue is empty, the endpoint is kept from running dry with
++    /// silence (above 3 ms, topped up by 2 ms), which also plays out the
++    /// filter's tail...
++    const LOW: u32 = 144;
++    const TOP_UP: u32 = 96;
++    /// ...until this much silence (50 ms): the sound is over.
++    const QUIET: usize = 2400;
++    /// `WAVE_FORMAT_IEEE_FLOAT`, `WAVE_FORMAT_EXTENSIBLE`,
++    /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
++    const FLOAT_TAG: u16 = 3;
++    const EXTENSIBLE_TAG: u16 = 0xfffe;
++    const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
++
++    /// One stream's way to the endpoint: a sound starts once [`START`] of it
++    /// is queued (or its first frame has waited [`START_WAIT`]) and ends after
++    /// [`QUIET`] frames with nothing from it.
++    #[derive(Default)]
++    pub(super) struct Stream {
++        pub(super) playing: bool,
++        waiting: Option<Instant>,
++        quiet: usize,
++    }
++
++    impl Stream {
++        /// Whether to take its frames now, with `queued` of them waiting.
++        pub(super) fn ready(&mut self, queued: usize) -> bool {
++            if self.playing {
++                return true;
++            }
++            if queued == 0 {
++                self.waiting = None;
++                return false;
++            }
++            let since = *self.waiting.get_or_insert_with(Instant::now);
++            if queued < START && since.elapsed() < START_WAIT {
++                return false;
++            }
++            *self = Stream {
++                playing: true,
++                waiting: None,
++                quiet: 0,
++            };
++            true
++        }
++
++        /// After `n` frames went out, `real` of them its own: false once the
++        /// sound is over.
++        pub(super) fn played(&mut self, n: usize, real: usize) -> bool {
++            self.quiet = if real > 0 { 0 } else { self.quiet + n };
++            if self.quiet >= QUIET {
++                self.playing = false;
++            }
++            self.playing
++        }
++    }
++
++    /// The oldest frames to drop from `queued` when it and the endpoint's
++    /// `padding` together pass [`MOST`] (the mixer's clock ahead of the
++    /// pad's): back to [`START`].
++    pub(super) fn excess(queued: usize, padding: u32) -> usize {
++        let total = queued + padding as usize;
++        if total > MOST {
++            (total - START).min(queued)
++        } else {
++            0
++        }
++    }
++
++    pub(super) fn run() {
++        // SAFETY: COM on this thread of ours.
++        if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
++            tracing::warn!("DualSense: haptics: no COM ({e}); not played");
++            return;
++        }
++        let mut told = false;
++        loop {
++            if super::super::RELEASING.load(Ordering::Acquire) {
++                return;
++            }
++            if super::super::active() {
++                // SAFETY: COM calls with what is built here.
++                match unsafe { find() } {
++                    Ok(Some((device, name))) => {
++                        told = false;
++                        // SAFETY: as above.
++                        let played = unsafe { play(&device, &name) };
++                        speaker::route(false);
++                        PLAYING.store(false, Ordering::Release);
++                        lock(&RING).clear();
++                        match played {
++                            Ok(true) => {}
++                            // Not a format it can play: it will not become one.
++                            Ok(false) => return,
++                            Err(e) => tracing::warn!(
++                                "DualSense: haptics: stopped ({e}); looking for the pad's audio again"
++                            ),
++                        }
++                    }
++                    Ok(None) if !told => {
++                        tracing::warn!(
++                            "DualSense: haptics: no 4-channel DualSense audio device (haptics need USB); looking every few seconds"
++                        );
++                        told = true;
++                    }
++                    Ok(None) => {}
++                    Err(e) => tracing::warn!(
++                        "DualSense: haptics: the audio devices could not be listed: {e}"
++                    ),
++                }
++            }
++            std::thread::sleep(Duration::from_secs(3));
++        }
++    }
++
++    /// The pad's endpoint: a render endpoint of its name with 4 channels.
++    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
++        // SAFETY: COM calls with what is built here; the property and the
++        // mix format are freed after reading.
++        unsafe {
++            let devices: IMMDeviceEnumerator =
++                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
++            let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
++            for i in 0..list.GetCount()? {
++                let device = list.Item(i)?;
++                let Ok(store) = device.OpenPropertyStore(STGM_READ) else {
++                    continue;
++                };
++                let Ok(mut value) = store.GetValue(&FRIENDLY_NAME) else {
++                    continue;
++                };
++                let inner = &value.Anonymous.Anonymous;
++                let name = if inner.vt == VT_LPWSTR && !inner.Anonymous.pwszVal.is_null() {
++                    inner.Anonymous.pwszVal.to_string().unwrap_or_default()
++                } else {
++                    String::new()
++                };
++                let _ = PropVariantClear(&mut value);
++                if !(name.contains("DualSense") || name.contains("Wireless Controller")) {
++                    continue;
++                }
++                let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
++                let format = client.GetMixFormat()?;
++                let channels = (*format).nChannels;
++                CoTaskMemFree(Some(format as *const _));
++                if channels == 4 {
++                    return Ok(Some((device, name)));
++                }
++            }
++            Ok(None)
++        }
++    }
++
++    /// Warns of what Windows may do to the samples on the way: a volume
++    /// below 100% or mute (the PS5 has none), or audio enhancements.
++    unsafe fn check_endpoint(device: &IMMDevice, name: &str) {
++        // SAFETY: COM calls on the endpoint; the property is freed after.
++        unsafe {
++            if let Ok(volume) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) {
++                let level = volume.GetMasterVolumeLevelScalar().unwrap_or(1.0);
++                let muted = volume.GetMute().is_ok_and(|m| m.as_bool());
++                if level < 0.995 || muted {
++                    tracing::warn!(
++                        "DualSense: haptics: Windows has \"{name}\" at {}%{}; Windows may scale the haptics and the speaker with it (the PS5 has no such volume for them): set it to 100% and unmuted (Sound settings)",
++                        (level * 100.0).round(),
++                        if muted { " and muted" } else { "" }
++                    );
++                }
++            }
++            let enhanced = device.OpenPropertyStore(STGM_READ).ok().and_then(|store| {
++                let mut value = store.GetValue(&DISABLE_SYSFX).ok()?;
++                let inner = &value.Anonymous.Anonymous;
++                let on = (inner.vt == VT_UI4).then(|| inner.Anonymous.ulVal == 0);
++                let _ = PropVariantClear(&mut value);
++                on
++            });
++            if enhanced == Some(true) {
++                tracing::warn!(
++                    "DualSense: haptics: Windows audio enhancements are on for \"{name}\" and may reshape the haptics: turn them off (Sound settings)"
++                );
++            }
++        }
++    }
++
++    /// Plays until the pad goes or the process ends; false when the
++    /// endpoint's format is not one it plays.
++    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<bool> {
++        // SAFETY: COM calls with what is built here; the render buffer is
++        // written between `GetBuffer` and `ReleaseBuffer` only.
++        unsafe {
++            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
++            let format = client.GetMixFormat()?;
++            let f = *format;
++            let float = f.wFormatTag == FLOAT_TAG
++                || (f.wFormatTag == EXTENSIBLE_TAG
++                    && f.cbSize >= 22
++                    && (format as *const u8)
++                        .add(24)
++                        .cast::<GUID>()
++                        .read_unaligned()
++                        == FLOAT_SUBTYPE);
++            let channels = usize::from(f.nChannels);
++            let (rate, bits) = (f.nSamplesPerSec, f.wBitsPerSample);
++            let result =
++                client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
++            CoTaskMemFree(Some(format as *const _));
++            result?;
++            if !(float && bits == 32 || !float && bits == 16) || rate != RATE || channels < 4 {
++                tracing::warn!(
++                    rate,
++                    bits,
++                    channels,
++                    "DualSense: haptics: \"{name}\" is not 48 kHz 4-channel float or 16-bit; not played"
++                );
++                return Ok(false);
++            }
++            check_endpoint(device, name);
++            let size = client.GetBufferSize()?;
++            let render: IAudioRenderClient = client.GetService()?;
++            client.Start()?;
++            PLAYING.store(true, Ordering::Release);
++            tracing::info!(
++                "DualSense: haptics: playing on \"{name}\" channels 3 and 4, nothing above 1.5 kHz (as the PS5 sends them)"
++            );
++            let mut band = Band::new();
++            let mut recorder = Recorder::create();
++            let (mut haptics, mut voice) = (Stream::default(), Stream::default());
++            let mut input = vec![[0f32; 2]; size as usize];
++            let mut spoken = vec![0f32; size as usize];
++            let mut out = vec![0f32; size as usize * channels];
++            loop {
++                std::thread::sleep(Duration::from_millis(2));
++                if super::super::RELEASING.load(Ordering::Acquire) || !super::super::active() {
++                    break;
++                }
++                // The Pad group may be made after the endpoint opened.
++                speaker::route(true);
++                let padding = client.GetCurrentPadding()?;
++                let room = TARGET.min(size).saturating_sub(padding) as usize;
++                let haptic_frames = {
++                    let mut ring = lock(&RING);
++                    let was = haptics.playing;
++                    if !haptics.ready(ring.len()) {
++                        0
++                    } else {
++                        if !was {
++                            stats::STARTS.fetch_add(1, Ordering::Relaxed);
++                        }
++                        let over = excess(ring.len(), padding);
++                        ring.drain(..over);
++                        stats::DROPPED.fetch_add(over as u64, Ordering::Relaxed);
++                        ring.len()
++                    }
++                };
++                let speaker_frames = if voice.ready(speaker::queued()) {
++                    speaker::drop_oldest(excess(speaker::queued(), padding));
++                    speaker::queued()
++                } else {
++                    0
++                };
++                // Both streams come from the same mixer frames: taken
++                // together, and one alone only while the other has none.
++                let n = match (haptic_frames, speaker_frames) {
++                    (0, s) => s,
++                    (h, 0) => h,
++                    (h, s) => h.min(s),
++                }
++                .min(room);
++                let n = if n > 0 {
++                    n
++                } else if (haptics.playing || voice.playing) && padding < LOW {
++                    // Nothing came: silence through the filter, keeping the
++                    // endpoint from running dry and playing out the tail.
++                    ((LOW + TOP_UP - padding) as usize).min(room)
++                } else {
++                    continue;
++                };
++                let real = if haptics.playing {
++                    let mut ring = lock(&RING);
++                    let real = n.min(ring.len());
++                    for (slot, frame) in input.iter_mut().zip(ring.drain(..real)) {
++                        *slot = frame;
++                    }
++                    real
++                } else {
++                    0
++                };
++                input[real..n].fill([0.0; 2]);
++                let said = if voice.playing {
++                    speaker::drain_into(&mut spoken[..n])
++                } else {
++                    0
++                };
++                spoken[said..n].fill(0.0);
++                out[..n * channels].fill(0.0);
++                for (i, o) in out.chunks_exact_mut(channels).take(n).enumerate() {
++                    o[1] = spoken[i];
++                    if !haptics.playing {
++                        continue;
++                    }
++                    let frame = input[i];
++                    let sent = band.push(frame);
++                    o[2] = sent[0];
++                    o[3] = sent[1];
++                    if let Some(r) = recorder.as_mut()
++                        && i < real
++                        && !r.push(sent, frame.map(|x| x.clamp(-1.0, 1.0)))
++                    {
++                        recorder = None;
++                    }
++                }
++                let data = render.GetBuffer(n as u32)?;
++                if float {
++                    std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), n * channels);
++                } else {
++                    let data = std::slice::from_raw_parts_mut(data.cast::<i16>(), n * channels);
++                    for (d, &s) in data.iter_mut().zip(&out[..n * channels]) {
++                        *d = (s * 32767.0).round() as i16;
++                    }
++                }
++                render.ReleaseBuffer(n as u32, 0)?;
++                stats::PLAYED.fetch_add(n as u64, Ordering::Relaxed);
++                speaker::stats::PLAYED.fetch_add(said as u64, Ordering::Relaxed);
++                if haptics.playing && !haptics.played(n, real) {
++                    band.reset();
++                }
++                if voice.playing {
++                    voice.played(n, said);
++                }
++            }
++            let _ = client.Stop();
++            Ok(true)
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// The gain at `hz` of what [`Band`] gives the pad, read the way the
++    /// pad reads it (every 16th sample), against the input's.
++    fn gain_db(hz: f64) -> f64 {
++        let mut band = Band::new();
++        let n = 48_000;
++        let tone = |i: usize| 0.5 * (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin();
++        let picked: Vec<f64> = (0..n)
++            .map(|i| f64::from(band.push([tone(i) as f32; 2])[0]))
++            .step_by(STEP)
++            .collect();
++        // After the filter's start, the 3 kHz samples' power against the
++        // tone's (0.125 for 0.5 amplitude).
++        let tail = &picked[picked.len() / 2..];
++        let power = tail.iter().map(|x| x * x).sum::<f64>() / tail.len() as f64;
++        10.0 * (power / 0.125).log10()
++    }
++
++    #[test]
++    fn passes_the_band_and_folds_nothing_back() {
++        for hz in [30.0, 100.0, 250.0, 500.0, 1000.0] {
++            let db = gain_db(hz);
++            assert!(db.abs() < 0.3, "{hz} Hz: {db:.2} dB");
++        }
++        // Above 1.5 kHz the pad would read a tone folded below it.
++        for hz in [1600.0, 2000.0, 2700.0, 3100.0, 4500.0, 9000.0] {
++            let db = gain_db(hz);
++            assert!(db < -38.0, "{hz} Hz folds back at {db:.1} dB");
++        }
++    }
++
++    #[test]
++    fn streams_start_and_end_together() {
++        use player::{Stream, excess};
++        let mut s = Stream::default();
++        assert!(!s.ready(0));
++        // A whole start's worth queued: it starts at once, and keeps going
++        // while frames come.
++        assert!(s.ready(768));
++        assert!(s.played(256, 256));
++        assert!(s.played(2000, 0));
++        // 2400 frames with nothing from it: the sound is over.
++        assert!(!s.played(400, 0));
++        assert!(!s.playing);
++        // The mixer ahead of the pad: back to a start's worth in all.
++        assert_eq!(excess(100, 1000), 0);
++        assert_eq!(excess(2500, 500), 2500 + 500 - 768);
++        assert_eq!(excess(2000, 1000), 2000);
++    }
++
++    #[test]
++    fn clamped_and_unity_at_rest() {
++        // Clamped input never leaves -1..1.
++        let mut band = Band::new();
++        assert!(
++            (0..2000)
++                .map(|_| band.push([50.0, -50.0]))
++                .all(|s| s[0] <= 1.0 && s[1] >= -1.0)
++        );
++        // A constant passes as it is, at full resolution (no 8-bit steps).
++        let mut band = Band::new();
++        let last = (0..2000).map(|_| band.push([0.003, -0.25])).last().unwrap();
++        assert!(
++            (last[0] - 0.003).abs() < 1e-5 && (last[1] + 0.25).abs() < 1e-5,
++            "{last:?}"
++        );
++        // Quiet texture is kept: a -50 dB tone comes out, not rounded to 0.
++        let mut band = Band::new();
++        let tone =
++            |i: usize| 0.003 * (2.0 * std::f32::consts::PI * 150.0 * i as f32 / 48_000.0).sin();
++        let out: Vec<f32> = (0..9600).map(|i| band.push([tone(i); 2])[0]).collect();
++        let peak = out[4800..].iter().fold(0f32, |m, x| m.max(x.abs()));
++        assert!((peak - 0.003).abs() < 2e-4, "{peak}");
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs b/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs
+new file mode 100644
+index 0000000..95b73a4
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/limiter.rs
+@@ -0,0 +1,350 @@
++//! The Adaptive Speed Limiter, as the PS5 build has it.
++//!
++//! Both builds' driving routine (PS5 `0x370cd00`, Xbox `0x14381fd30`) ends
++//! the same way: the player's controls update (`0x370d2f0` / `0x142e16180`)
++//! takes, while the "limit speed" control flag (0x20) is on, the road's
++//! speed limit from the vehicle's route (capped at 60 m/s), keeps it as the
++//! controls' target (+0xac) and has the title's speed controller (`0x64e920`
++//! / `0x1454155c0`) set the gas below it and the brake above it (the PS5
++//! recording: the target held at 20.2 m/s on the residential road, 38 m/s on
++//! the highway, the gas modulated and the brake applied over it). What only
++//! the PS5 has is the gate that turns the flag on (`0x370ce19`..`0x370cee1`);
++//! at that point the Xbox build calls the gate's kill-switch lookup and drops
++//! its answer, then stamps the re-arm time (+0x114) on every frame. The call
++//! is redirected here ([`stub`]), and the gate runs as on the PS5:
++//!
++//! - the setting: the menu's Adaptive Speed Limiter (+0x27c of the PS5's
++//!   settings); here a DualSense being open, unless
++//!   `LARP_DS_SPEED_LIMITER=0` ([`super::limiter_setting`]; the notch
++//!   follows it, as on the PS5);
++//! - the vehicle's driving object (+8 of the state) has its script flag
++//!   +0x14d set; accelerate below 0.88 and no brake; state +0x28 clear;
++//!   the vehicle's slot-18 component without bit 0x10 of +0x12; and the
++//!   re-arm time clear (the title clears it 1750 ms after it was set);
++//! - the kill switch: on the PS5, while the system its lookup names is
++//!   active, the gate also needs two globals to differ; the Xbox build has
++//!   no counterpart of them (nothing there writes or compares them), so
++//!   the lookup is called, as the Xbox code does, and not held against it.
++//!
++//! Three ways out, as the PS5's:
++//!
++//! - it passes: the flag goes on, the controls update runs, and the PS5's
++//!   output block for a frame with the limiter on (`0x370cee9`.., `bl` = 1)
++//!   sets the gas; the title then resumes at its target-speed cap
++//!   (`0x14381ff77`);
++//! - only the re-arm time stops it (`0x370cec7`): the PS5 leaves the time as
++//!   it is (`0x370cf99`), so the limiter comes back 1750 ms after the last
++//!   frame that failed (the recording: 1.77 s after each kickdown or brake).
++//!   Here the Xbox code resumes past its stamp (`0x14381fef4`). 1.2 let the
++//!   Xbox stamp it again on those frames too, so the time never ran out and
++//!   the limiter did not come back once it had let go;
++//! - anything else stops it: the Xbox code runs as it was (the stamp, as the
++//!   PS5's `0x370cf88`, the controls update and the output block with
++//!   `bl` = 0, which is the Xbox's own).
++
++use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
++
++/// The kill-switch lookup's call in the Xbox driving routine, where the
++/// routine reaches its target-speed cap, and its controls update call just
++/// past the re-arm stamp.
++const CALL_SITE: usize = 0x381_fee6;
++const CALL: [u8; 5] = [0xe8, 0xa5, 0x75, 0x78, 0x01];
++const RESUME: usize = 0x381_ff77;
++const PAST_STAMP: usize = 0x381_fef4;
++/// The bytes between the call and [`PAST_STAMP`]: `mov rcx, rdi` and the
++/// stamp, `mov [rsi+0x114], ebp`.
++const STAMP: [u8; 9] = [0x48, 0x89, 0xf9, 0x89, 0xae, 0x14, 0x01, 0x00, 0x00];
++/// The title functions the PS5 gate and its output block call, in the Xbox
++/// build (PS5 in brackets).
++const KILL_SWITCH: usize = 0x4fa_7490; // 0x370dac0
++const VEHICLE_SLOT_18: usize = 0x505_72a0; // 0x28bdb0
++const SET_FLAG: usize = 0x1a7_b4d0; // 0x370ca00
++const UPDATE_CONTROLS: usize = 0x2e1_6180; // 0x370d2f0
++const DRIVER_CHECK: usize = 0x4fe_3840; // 0x73b180
++const VEHICLE_CHECK: usize = 0x4eb_36c0; // 0xdf6560
++
++type Plain = extern "system" fn() -> u8;
++type Lookup = extern "system" fn(u32) -> usize;
++type SetFlag = extern "system" fn(usize, u32, u8);
++type Update = extern "system" fn(usize);
++type Check = extern "system" fn(usize, u8) -> u8;
++type CheckId = extern "system" fn(u32, u8) -> u8;
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++/// `RESUME` and `PAST_STAMP` in the image, for [`stub`].
++static RESUME_AT: AtomicUsize = AtomicUsize::new(0);
++static PAST_STAMP_AT: AtomicUsize = AtomicUsize::new(0);
++/// For `LARP_DS_LOG`, the last driving frame: what the gate did
++/// ([`Gate`] as u8), the controls' target speed (f32 bits), and the kill
++/// switch's answer; and the frames the re-arm time held it off since the
++/// last trace.
++static GATE: AtomicU8 = AtomicU8::new(0);
++static TARGET: AtomicU32 = AtomicU32::new(0);
++static KILL: AtomicBool = AtomicBool::new(false);
++static REARMING: AtomicU32 = AtomicU32::new(0);
++
++/// What the gate did with a driving frame.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[repr(u8)]
++pub(super) enum Gate {
++    /// It failed: the Xbox code runs as it was, the re-arm stamp included.
++    Failed = 0,
++    /// It held: the frame is done up to the target-speed cap.
++    Held = 1,
++    /// Only the re-arm time stopped it: past the stamp.
++    Rearming = 2,
++}
++
++/// What the driving routine holds where it is redirected, as [`stub`]
++/// passes it.
++#[repr(C)]
++struct Frame {
++    gas: *mut f32,
++    brake: *mut f32,
++    out: *mut f32,
++    accelerate: f32,
++    braking: f32,
++}
++
++/// Redirects the kill-switch call.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    // SAFETY: the caller's; mapped code.
++    if unsafe {
++        std::slice::from_raw_parts((base + CALL_SITE + CALL.len()) as *const u8, STAMP.len())
++    } != STAMP
++    {
++        return Err(format!(
++            "title+{:#x} is not the expected code",
++            CALL_SITE + CALL.len()
++        ));
++    }
++    BASE.store(base, Ordering::Release);
++    RESUME_AT.store(base + RESUME, Ordering::Release);
++    PAST_STAMP_AT.store(base + PAST_STAMP, Ordering::Release);
++    // SAFETY: the caller's; the call is compared first.
++    unsafe { larp_loader::call_site(base + CALL_SITE, &CALL, stub as *const () as usize) }
++        .map_err(|e| e.to_string())
++}
++
++/// For `LARP_DS_LOG`: whether the limiter held in the last driving frame,
++/// the controls' target speed then in m/s (`None` while there is none), the
++/// kill switch, and the frames the re-arm time held it off since the last
++/// call.
++pub(super) fn state() -> (bool, Option<f32>, bool, u32) {
++    let target = f32::from_bits(TARGET.load(Ordering::Relaxed));
++    (
++        GATE.load(Ordering::Relaxed) == Gate::Held as u8,
++        (0.0..60.5)
++            .contains(&target)
++            .then_some(target)
++            .filter(|&t| t > 0.0),
++        KILL.load(Ordering::Relaxed),
++        REARMING.swap(0, Ordering::Relaxed),
++    )
++}
++
++fn at<T>(offset: usize) -> T {
++    let address = BASE.load(Ordering::Acquire) + offset;
++    // SAFETY: `T` is the type of the title function at `offset` (above).
++    unsafe { std::mem::transmute_copy(&address) }
++}
++
++/// At the call: the state (rsi), the controls (rdi), the gas, brake and
++/// output slots (r15, r14, rbx) and the accelerate and brake values (xmm7,
++/// xmm6) go to [`gate`]. A frame that failed returns to the routine, as the
++/// call would; a frame it held leaves for the target-speed cap; a frame the
++/// re-arm time stopped goes on past the stamp, with the controls in rcx as
++/// the routine's `mov rcx, rdi` leaves them.
++#[unsafe(naked)]
++extern "system" fn stub() {
++    core::arch::naked_asm!(
++        "sub rsp, 0x48",
++        "mov [rsp + 0x20], r15",
++        "mov [rsp + 0x28], r14",
++        "mov [rsp + 0x30], rbx",
++        "movss [rsp + 0x38], xmm7",
++        "movss [rsp + 0x3c], xmm6",
++        "mov rcx, rsi",
++        "mov rdx, rdi",
++        "lea r8, [rsp + 0x20]",
++        "call {gate}",
++        "add rsp, 0x48",
++        "cmp al, 1",
++        "je 2f",
++        "ja 3f",
++        "ret",
++        "2:",
++        "add rsp, 8",
++        "jmp qword ptr [rip + {resume}]",
++        "3:",
++        "add rsp, 8",
++        "mov rcx, rdi",
++        "jmp qword ptr [rip + {past_stamp}]",
++        gate = sym gate,
++        resume = sym RESUME_AT,
++        past_stamp = sym PAST_STAMP_AT,
++    )
++}
++
++/// The PS5 gate for one driving frame ([`Gate`] as u8).
++extern "system" fn gate(state: usize, controls: usize, frame: *const Frame) -> u8 {
++    // The call the Xbox code makes here, made as it was.
++    let kill = at::<Plain>(KILL_SWITCH)() != 0;
++    KILL.store(kill, Ordering::Relaxed);
++    // SAFETY: the routine's own state, controls and slots, live for the
++    // frame; the calls are the title's, on its thread, with the arguments
++    // the PS5 code gives them.
++    let gate = if super::limiter_setting() {
++        unsafe { holds(state, &*frame) }
++    } else {
++        Gate::Failed
++    };
++    GATE.store(gate as u8, Ordering::Relaxed);
++    match gate {
++        Gate::Failed => {}
++        Gate::Rearming => {
++            REARMING.fetch_add(1, Ordering::Relaxed);
++        }
++        // SAFETY: as above.
++        Gate::Held => unsafe {
++            at::<SetFlag>(SET_FLAG)(controls, 0x20, 1);
++            at::<Update>(UPDATE_CONTROLS)(controls);
++            output(state, controls, &*frame);
++            TARGET.store(
++                (*((controls + 0xac) as *const f32)).to_bits(),
++                Ordering::Relaxed,
++            );
++        },
++    }
++    gate as u8
++}
++
++/// The gate's conditions (PS5 `0x370ce19`..`0x370cecd`), in its order: the
++/// re-arm time is asked last, and alone it does not stamp.
++///
++/// # Safety
++/// As [`gate`].
++unsafe fn holds(state: usize, frame: &Frame) -> Gate {
++    // SAFETY: the caller's.
++    unsafe {
++        let driving = *((state + 8) as *const usize);
++        if driving == 0 {
++            return Gate::Failed;
++        }
++        let vehicle = *((driving + 8) as *const usize) & !0xf;
++        if vehicle == 0 {
++            return Gate::Failed;
++        }
++        let slot = at::<Lookup>(VEHICLE_SLOT_18)(*((vehicle + 0x9c) as *const u32));
++        let passes = *((driving + 0x14d) as *const u8) == 1
++            && pedals(frame.accelerate, frame.braking)
++            && *((state + 0x28) as *const u8) == 0
++            && (slot == 0 || *((slot + 0x12) as *const u8) & 0x10 == 0);
++        verdict(passes, *((state + 0x114) as *const u32))
++    }
++}
++
++/// The gate's answer once its other conditions are known, and the re-arm
++/// time (0 when clear).
++fn verdict(passes: bool, rearm: u32) -> Gate {
++    match (passes, rearm) {
++        (false, _) => Gate::Failed,
++        (true, 0) => Gate::Held,
++        (true, _) => Gate::Rearming,
++    }
++}
++
++/// As compared there: brake at or below 0 and accelerate below 0.88 (a NaN
++/// fails both).
++fn pedals(accelerate: f32, braking: f32) -> bool {
++    0.0 >= braking && 0.88 > accelerate
++}
++
++/// The PS5's output block for a frame with the limiter on (`0x370cee9`,
++/// `bl` = 1): only while the controls hold a pedal state (+0x44), the gas
++/// takes the controls' (bounded by the accelerate value where the driver
++/// checks pass) and the brake is left as it is.
++///
++/// # Safety
++/// As [`gate`].
++unsafe fn output(state: usize, controls: usize, frame: &Frame) {
++    // SAFETY: the caller's.
++    unsafe {
++        if *((controls + 0x44) as *const u8) != 1 {
++            return;
++        }
++        let pedal = *((controls + 0x38) as *const f32);
++        let flags = *((controls + 0x204) as *const u32);
++        let gas = if flags & 0x20004 != 0 {
++            pedal
++        } else {
++            let link = *((*((state + 8) as *const usize) + 8) as *const usize);
++            let vehicle = link & !0xf;
++            let bounded = at::<Check>(DRIVER_CHECK)(vehicle, 0) == 0
++                || at::<CheckId>(VEHICLE_CHECK)(*((vehicle + 0x9c) as *const u32), 0) != 0;
++            if bounded {
++                lesser(frame.accelerate, pedal)
++            } else {
++                pedal
++            }
++        };
++        *frame.gas = gas;
++        *frame.out = *frame.brake;
++    }
++}
++
++/// `vminss a, b`: `a` when below `b`, else `b` (also when either is NaN).
++fn lesser(a: f32, b: f32) -> f32 {
++    if a < b { a } else { b }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn pedals_as_compared() {
++        assert!(pedals(0.7, 0.0));
++        assert!(pedals(0.0, -0.1));
++        assert!(!pedals(0.88, 0.0));
++        assert!(!pedals(0.5, 0.01));
++        assert!(!pedals(f32::NAN, 0.0));
++        assert!(!pedals(0.5, f32::NAN));
++    }
++
++    #[test]
++    fn the_rearm_time_alone_does_not_stamp() {
++        assert_eq!(verdict(true, 0), Gate::Held);
++        assert_eq!(verdict(true, 0x1234), Gate::Rearming);
++        assert_eq!(verdict(false, 0), Gate::Failed);
++        assert_eq!(verdict(false, 0x1234), Gate::Failed);
++    }
++
++    #[test]
++    fn past_the_stamp_is_the_controls_update() {
++        // `call` at PAST_STAMP, right after the 9 bytes of `mov rcx, rdi` and
++        // the stamp that follow the kill-switch call.
++        assert_eq!(CALL_SITE + CALL.len() + STAMP.len(), PAST_STAMP);
++    }
++
++    #[test]
++    fn lesser_is_vminss() {
++        assert_eq!(lesser(0.3, 0.6), 0.3);
++        assert_eq!(lesser(0.6, 0.3), 0.3);
++        assert_eq!(lesser(f32::NAN, 0.3), 0.3);
++        assert!(lesser(0.3, f32::NAN).is_nan());
++    }
++
++    #[test]
++    fn call_reaches_the_kill_switch() {
++        let rel = i32::from_le_bytes(CALL[1..].try_into().unwrap());
++        assert_eq!(
++            (CALL_SITE + 5).wrapping_add_signed(rel as isize),
++            KILL_SWITCH
++        );
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs b/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs
+new file mode 100644
+index 0000000..98ad82c
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/mod.rs
+@@ -0,0 +1,794 @@
++//! The DualSense as the title's PS5 build drives it.
++//!
++//! The Xbox build keeps the PS5 build's pad code for everything the
++//! DualSense does; what it lacks are the last steps to the pad. This module
++//! puts them back, each as the PS5 build does it with the same title data:
++//!
++//! - adaptive triggers and the light bar: the effect objects the title
++//!   builds (its pad class's apply, read here), encoded as the PS5's pad
++//!   library encodes them (`trigger`), and the R2 notch the PS5 build adds
++//!   in vehicles (`notch`);
++//! - the Adaptive Speed Limiter: the PS5 build's gate that has the title
++//!   hold the road's speed while R2 rests at the notch (`limiter`);
++//! - rumble: the PS5 build's motor levels (`rumble`), sent as the bytes it
++//!   hands `scePadSetVibration` and played by the pad's own rumble
++//!   emulation;
++//! - haptics: the title's `PadHaptics` submix at the PS5 build's gain, on
++//!   the pad's actuators over USB audio, band-limited as the PS5 sends it
++//!   to the pad (`haptics`), with the car's engine haptics set from the
++//!   PS5 build's settings objects (`vehicle`);
++//! - the speaker: the PS5 build's `Pad` mix group, which the sounds made for
++//!   the pad's speaker (the phone, calls, the police radio) go to, on the
++//!   pad's speaker over the same USB audio (`speaker`).
++//!
++//! `LARP_DS_LOG=1` logs four times a second what went to the pad and how the
++//! title set the haptic levels (`watch`); `LARP_DS_RECORD=1` records the
++//! haptics (`haptics`).
++//!
++//! The hooks are placed once, before the title runs ([`install`]), and act
++//! only while SDL has a DualSense open ([`active`]); with any other pad the
++//! title runs as it was. `LARP_DUALSENSE=0` leaves everything out.
++//!
++//! The reports go through SDL, which owns the pad: [`Output`] builds the
++//! 47 bytes that USB and Bluetooth reports share (SDL's
++//! `DS5EffectsState_t`) for `SDL_SendGamepadEffect`. On the way out of the
++//! process [`release`] writes the release report to the pad itself.
++
++mod haptics;
++mod limiter;
++mod notch;
++mod rumble;
++mod speaker;
++mod trigger;
++mod vehicle;
++mod watch;
++
++use std::ffi::{CString, c_char, c_int, c_void};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++use super::lock;
++
++/// The bytes of an output report both transports share, after the report
++/// id (USB) or the id and two header bytes (Bluetooth).
++pub(super) const EFFECTS: usize = 47;
++
++/// `SDL_GetRealGamepadType`'s `SDL_GAMEPAD_TYPE_PS5`: the DualSense and
++/// the DualSense Edge.
++pub(super) const SDL_PS5: c_int = 6;
++
++/// One trigger's 11 effect bytes, as the pad takes them.
++type Trigger = [u8; 11];
++
++/// The light bar while the title has set no colour, or has reset it (a
++/// type 2 effect, `scePadResetLightBar` on the PS5): off, as GTA VI on a
++/// PS5 leaves it until it sets one (the player LED stays as SDL lit it).
++/// SDL lights it in the player's colour when it opens the pad; the first
++/// report puts it out.
++const LIGHTBAR_OFF: [u8; 3] = [0, 0, 0];
++/// The light bar on the way out of the process: the first player's colour
++/// (SDL's), as the console's own when a game closes.
++const LIGHTBAR_SYSTEM: [u8; 3] = [0, 0, 0x40];
++
++/// `LARP_DUALSENSE=0` leaves the pad to SDL as any other.
++fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_DUALSENSE").map_or(true, |v| v.trim() != "0"))
++}
++
++/// `LARP_DS_LOG=1`: what went to the pad, four times a second
++/// (`haptics::trace`).
++fn logging() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_DS_LOG").is_ok_and(|v| v.trim() == "1"))
++}
++
++/// DualSenses SDL has open.
++static OPEN: AtomicU32 = AtomicU32::new(0);
++/// Set on the way out: nothing more goes to the pad but the release.
++static RELEASING: AtomicBool = AtomicBool::new(false);
++
++/// Whether the PS5 build's behaviour is on: a DualSense is open.
++pub(crate) fn active() -> bool {
++    OPEN.load(Ordering::Relaxed) > 0 && !RELEASING.load(Ordering::Relaxed)
++}
++
++/// The PS5 menu's Adaptive Speed Limiter (+0x27c of its settings), which
++/// both the R2 notch and the limiter ask: on while a DualSense is open,
++/// unless `LARP_DS_SPEED_LIMITER=0` (as turning it off in that menu).
++pub(crate) fn limiter_setting() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    active()
++        && *ON.get_or_init(|| {
++            std::env::var("LARP_DS_SPEED_LIMITER").map_or(true, |v| v.trim() != "0")
++        })
++}
++
++/// What the title asked of the pad last: each trigger's effect (`[0; 11]`
++/// for none) and the light bar (`None` until it sets one, or after it
++/// resets it: off).
++#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
++pub(super) struct Title {
++    pub(super) left: Trigger,
++    pub(super) right: Trigger,
++    pub(super) lightbar: Option<[u8; 3]>,
++}
++
++static TITLE: Mutex<Title> = Mutex::new(Title {
++    left: [0; 11],
++    right: [0; 11],
++    lightbar: None,
++});
++
++/// The title image, once the hooks are placed.
++static BASE: AtomicUsize = AtomicUsize::new(0);
++
++/// Places the hooks in the title image at `base` (the build whose hash is
++/// `blake3_hex`), before the title runs.
++pub fn install(blake3_hex: &str, base: usize) {
++    if !enabled() {
++        tracing::info!("DualSense: off (LARP_DUALSENSE=0)");
++        return;
++    }
++    if blake3_hex != super::DUALSENSE_BUILD {
++        tracing::info!("DualSense: no hooks for this build; the pad works as any other");
++        return;
++    }
++    BASE.store(base, Ordering::Release);
++    // SAFETY (every call): the image of `BUILD` at `base`, before the title
++    // runs; each placement compares the bytes it replaces first.
++    let placed = [
++        ("trigger effects and light bar", unsafe {
++            install_apply(base)
++        }),
++        ("R2 notch", unsafe { notch::install(base) }),
++        ("adaptive speed limiter", unsafe { limiter::install(base) }),
++        ("PS5 motor levels", unsafe { rumble::install(base) }),
++        ("haptics", unsafe { haptics::install(base) }),
++        ("speaker", unsafe { speaker::install(base) }),
++        ("engine haptics settings", unsafe { vehicle::install(base) }),
++    ];
++    for (what, result) in placed {
++        match result {
++            Ok(()) => {
++                tracing::info!("DualSense: {what}: as on the PS5 while a DualSense is connected")
++            }
++            Err(e) => tracing::warn!("DualSense: {what}: not placed: {e}"),
++        }
++    }
++    install_console_handler();
++    if logging() {
++        // SAFETY: as the placements above.
++        unsafe { watch::install(base) };
++        let _ = std::thread::Builder::new()
++            .name("dualsense trace".into())
++            .spawn(|| {
++                loop {
++                    std::thread::sleep(Duration::from_millis(250));
++                    if active() {
++                        haptics::trace();
++                    }
++                }
++            });
++    }
++}
++
++/// The title's pad class apply (`0x140c16250`) and the slot of its table
++/// that holds it.
++const APPLY: usize = 0xc1_6250;
++const APPLY_SLOT: usize = 0x65f_1cf0;
++static APPLY_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++
++/// Points the pad class's apply slot at [`apply`].
++///
++/// # Safety
++/// As [`install`]'s calls.
++unsafe fn install_apply(base: usize) -> Result<(), String> {
++    APPLY_ORIGINAL.store(base + APPLY, Ordering::Release);
++    let hook = apply as *const () as usize;
++    // SAFETY: the caller's; the slot holds the apply (compared first).
++    unsafe {
++        larp_loader::patch(
++            base + APPLY_SLOT,
++            &(base + APPLY).to_le_bytes(),
++            &hook.to_le_bytes(),
++        )
++    }
++    .map_err(|e| e.to_string())
++}
++
++/// In place of the pad class's apply: the title's own apply, then the
++/// trigger and light bar effects of the list it was given are kept for the
++/// pad. The list is `{ pointer to objects, count }`.
++unsafe extern "system" fn apply(pad: *mut c_void, list: *const c_void) -> u8 {
++    notch::set_pad(pad as usize);
++    // SAFETY: the apply the slot held, with its arguments.
++    let original: unsafe extern "system" fn(*mut c_void, *const c_void) -> u8 =
++        unsafe { std::mem::transmute(APPLY_ORIGINAL.load(Ordering::Acquire)) };
++    let result = unsafe { original(pad, list) };
++    if active() {
++        // SAFETY: the title's list; `capture` checks what it follows.
++        unsafe { capture(list) };
++    }
++    result
++}
++
++/// Reads the effect objects in `list`. Each starts with its table (in the
++/// image), whose second entry returns its kind; its target is at +8, its
++/// values from +0x10. Targets: 0 and 1 the motors (rumble, which reaches
++/// the pad already), 2 L2, 3 R2, 4 the light bar. The title sends an
++/// effect when it changes: a trigger keeps its effect until the next.
++///
++/// # Safety
++/// `list` is null or the list the title passed its apply.
++unsafe fn capture(list: *const c_void) {
++    /// The image's mapped size (`SizeOfImage`), for checking pointers.
++    const IMAGE_SIZE: usize = 0xb06_c200;
++    let base = BASE.load(Ordering::Acquire);
++    if list.is_null() || base == 0 {
++        return;
++    }
++    let in_image = |address: usize| (base..base + IMAGE_SIZE).contains(&address);
++    // SAFETY: the list's layout; the objects and their tables are checked
++    // before each read through them.
++    unsafe {
++        let objects = std::ptr::read_unaligned(list.cast::<*const *const u8>());
++        let count = std::ptr::read_unaligned(list.cast::<u8>().add(8).cast::<u32>());
++        if objects.is_null() || count == 0 || count > 64 {
++            return;
++        }
++        let mut title = *lock(&TITLE);
++        for index in 0..count as usize {
++            let object = std::ptr::read_unaligned(objects.add(index));
++            if object.is_null() {
++                continue;
++            }
++            let table = std::ptr::read_unaligned(object.cast::<usize>());
++            if !in_image(table) {
++                continue;
++            }
++            let getter = std::ptr::read_unaligned((table as *const usize).add(1));
++            if !in_image(getter) {
++                continue;
++            }
++            let kind: unsafe extern "system" fn(*const u8) -> i32 = std::mem::transmute(getter);
++            let kind = kind(object);
++            let target = std::ptr::read_unaligned(object.add(8).cast::<u32>());
++            let values = std::ptr::read_unaligned(object.add(0x10).cast::<[u8; 16]>());
++            match target {
++                2 | 3 => {
++                    let Some(effect) = trigger::decode(kind, &values) else {
++                        continue;
++                    };
++                    // One the PS5's pad library would refuse leaves the
++                    // trigger as it was, as there.
++                    let Some(bytes) = trigger::encode(effect) else {
++                        continue;
++                    };
++                    // A release is no effect: the report sends the pad its
++                    // release once (`resolve`).
++                    let bytes = if bytes[0] == 0x05 { [0; 11] } else { bytes };
++                    if target == 2 {
++                        title.left = bytes;
++                    } else {
++                        title.right = bytes;
++                    }
++                }
++                4 => match kind {
++                    1 => title.lightbar = Some([values[0], values[1], values[2]]),
++                    2 => title.lightbar = None,
++                    _ => {}
++                },
++                _ => {}
++            }
++        }
++        *lock(&TITLE) = title;
++    }
++}
++
++/// A motor level (0..=65535) as the PS5 build hands it to
++/// `scePadSetVibration`: `(level * 0xff01) >> 24`, the level / 257 rounded
++/// down.
++fn motor_byte(level: u16) -> u8 {
++    ((u32::from(level) * 0xff01) >> 24) as u8
++}
++
++/// The triggers to send after `sent`: a trigger whose effect ended gets the
++/// pad's release (`0x05`) once, then nothing.
++fn resolve(sent: Trigger, wanted: Trigger) -> Trigger {
++    if wanted[0] != 0 {
++        wanted
++    } else if sent[0] != 0 && sent[0] != 0x05 {
++        trigger::OFF
++    } else {
++        [0; 11]
++    }
++}
++
++/// The 47 bytes for the motors (heavy, light), the triggers to send, the
++/// light bar and the pad's audio (`speaker`).
++fn effects(
++    heavy: u8,
++    light: u8,
++    left: Trigger,
++    right: Trigger,
++    lightbar: [u8; 3],
++    audio: speaker::Audio,
++) -> [u8; EFFECTS] {
++    let mut e = [0u8; EFFECTS];
++    // Compatible vibration: the pad's rumble emulation plays the motor
++    // bytes, zero included (it stops). "Disable audio haptics" (0x02) stays
++    // clear: the USB audio haptics play beside it.
++    e[0] = 0x01;
++    // Motor power reduction, at none (byte 36: rumble in the low bits,
++    // triggers in the high ones): the PS5's "Strong".
++    e[1] = 0x40;
++    e[2] = light;
++    e[3] = heavy;
++    if right[0] != 0 {
++        e[0] |= 0x04;
++        e[10..21].copy_from_slice(&right);
++    }
++    if left[0] != 0 {
++        e[0] |= 0x08;
++        e[21..32].copy_from_slice(&left);
++    }
++    // Every report sets the light bar, so SDL's colour never shows.
++    e[1] |= 0x04;
++    e[44..47].copy_from_slice(&lightbar);
++    speaker::set_report(&mut e, audio);
++    e
++}
++
++/// What one report carries, to send another only when it changes.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++struct Sent {
++    heavy: u8,
++    light: u8,
++    audio: speaker::Audio,
++    title: Title,
++}
++
++/// The reports for one open DualSense.
++#[derive(Default)]
++pub(super) struct Output {
++    sent: Option<Sent>,
++    /// What is waiting for [`Output::delivered`] or [`Output::refused`].
++    pending: Option<Sent>,
++    /// After a refusal, when to try again.
++    retry: Option<Instant>,
++}
++
++impl Output {
++    /// The report for the title's motor levels (heavy, light; 0..65535) and
++    /// its trigger and light bar effects, when it differs from the last one
++    /// sent.
++    pub(super) fn next(&mut self, (heavy, light): (u16, u16)) -> Option<[u8; EFFECTS]> {
++        if RELEASING.load(Ordering::Acquire) || self.retry.is_some_and(|at| Instant::now() < at) {
++            return None;
++        }
++        let now = Sent {
++            heavy: motor_byte(heavy),
++            light: motor_byte(light),
++            audio: speaker::audio(
++                self.sent.map_or(speaker::Audio::Untouched, |s| s.audio),
++                false,
++            ),
++            title: *lock(&TITLE),
++        };
++        if self.sent == Some(now) {
++            return None;
++        }
++        let before = self.sent.map(|s| s.title).unwrap_or_default();
++        self.pending = Some(now);
++        if logging() {
++            stats::sent(now.heavy, now.light);
++        }
++        Some(effects(
++            now.heavy,
++            now.light,
++            resolve(before.left, now.title.left),
++            resolve(before.right, now.title.right),
++            now.title.lightbar.unwrap_or(LIGHTBAR_OFF),
++            now.audio,
++        ))
++    }
++
++    pub(super) fn delivered(&mut self) {
++        self.sent = self.pending.take().or(self.sent);
++        self.retry = None;
++    }
++
++    /// SDL refused the report: tried again in a second (SDL waits in a
++    /// refused send, and the thread that sends also reads the pads).
++    pub(super) fn refused(&mut self) {
++        self.pending = None;
++        self.retry = Some(Instant::now() + Duration::from_secs(1));
++    }
++}
++
++/// SDL's HID calls, for [`release`]: `SDL_hid_open_path`, `SDL_hid_write`,
++/// `SDL_hid_close`.
++pub(super) struct Hid {
++    pub(super) open: unsafe extern "C" fn(*const c_char) -> *mut c_void,
++    pub(super) write: unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
++    pub(super) close: unsafe extern "C" fn(*mut c_void) -> c_int,
++}
++
++static HID: OnceLock<Hid> = OnceLock::new();
++
++/// An open DualSense: its HID path and transport.
++struct Pad {
++    path: CString,
++    bluetooth: bool,
++}
++
++static PADS: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
++
++/// SDL opened a DualSense (`path` its HID path; `None` when SDL has none).
++/// From now on the hooks act; the haptics player starts with the first.
++pub(super) fn opened(hid: Hid, path: Option<CString>, bluetooth: bool) {
++    let _ = HID.set(hid);
++    if let Some(path) = path {
++        lock(&PADS).push(Pad { path, bluetooth });
++    }
++    if enabled() && OPEN.fetch_add(1, Ordering::AcqRel) == 0 {
++        tracing::info!(
++            bluetooth,
++            "DualSense: connected; the PS5 build's triggers, light bar, rumble and haptics"
++        );
++        haptics::start();
++    }
++}
++
++/// SDL closed a DualSense.
++pub(super) fn closed(path: Option<&CString>) {
++    if let Some(path) = path {
++        lock(&PADS).retain(|pad| &pad.path != path);
++    }
++    let was = OPEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
++    if was == Ok(1) {
++        tracing::info!(
++            "DualSense: disconnected; the title's Xbox behaviour until one connects again"
++        );
++    }
++}
++
++/// Whether DualSenses get the PS5 build's reports (else SDL rumbles them).
++pub(super) fn reports() -> bool {
++    enabled()
++}
++
++/// Releases the triggers and stops the motors of every open DualSense,
++/// written to the pad directly (SDL's own writes may not run again): on
++/// the way out of the process, from any thread. Once.
++pub fn release() {
++    if RELEASING.swap(true, Ordering::AcqRel) || OPEN.load(Ordering::Acquire) == 0 {
++        return;
++    }
++    let Some(hid) = HID.get() else {
++        return;
++    };
++    // A report SDL is writing now goes before ours.
++    std::thread::sleep(Duration::from_millis(20));
++    // The speaker's output path back to the pad's own, if it played.
++    let block = effects(
++        0,
++        0,
++        trigger::OFF,
++        trigger::OFF,
++        LIGHTBAR_SYSTEM,
++        speaker::audio(speaker::Audio::Untouched, true),
++    );
++    for pad in lock(&PADS).iter() {
++        let report = report(&block, pad.bluetooth);
++        // SAFETY: SDL's HID calls, with a terminated path and our buffer.
++        unsafe {
++            let device = (hid.open)(pad.path.as_ptr());
++            if !device.is_null() {
++                (hid.write)(device, report.as_ptr(), report.len());
++                (hid.close)(device);
++            }
++        }
++    }
++}
++
++/// The output report around `block`: USB 0x02 (48 bytes), or Bluetooth
++/// 0x31 (78 bytes, with its CRC), as SDL frames them.
++fn report(block: &[u8; EFFECTS], bluetooth: bool) -> Vec<u8> {
++    if !bluetooth {
++        let mut r = vec![0x02];
++        r.extend_from_slice(block);
++        return r;
++    }
++    let mut r = vec![0u8; 78];
++    r[0] = 0x31;
++    r[2] = 0x10;
++    r[3..3 + EFFECTS].copy_from_slice(block);
++    let crc = crc32(&[&[0xa2], &r[..74]]);
++    r[74..].copy_from_slice(&crc.to_le_bytes());
++    r
++}
++
++/// CRC-32 (IEEE) over `parts` in order.
++fn crc32(parts: &[&[u8]]) -> u32 {
++    let mut crc = !0u32;
++    for &byte in parts.iter().flat_map(|p| p.iter()) {
++        crc ^= u32::from(byte);
++        for _ in 0..8 {
++            crc = if crc & 1 != 0 {
++                (crc >> 1) ^ 0xedb8_8320
++            } else {
++                crc >> 1
++            };
++        }
++    }
++    !crc
++}
++
++/// Closing the console window ends the process without the title's exit:
++/// the pad is released there too.
++fn install_console_handler() {
++    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
++    unsafe extern "system" fn on_ctrl(kind: u32) -> i32 {
++        // Ctrl+C, Ctrl+Break, the window closed.
++        if kind <= 2 {
++            release();
++        }
++        0
++    }
++    // SAFETY: a handler for the life of the process.
++    unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
++}
++
++/// `LARP_DS_LOG`: what went to the pad, summed up per trace line.
++mod stats {
++    use std::sync::atomic::{AtomicU32, Ordering};
++
++    static REPORTS: AtomicU32 = AtomicU32::new(0);
++    static MOTORS: AtomicU32 = AtomicU32::new(0);
++
++    pub(super) fn sent(heavy: u8, light: u8) {
++        REPORTS.fetch_add(1, Ordering::Relaxed);
++        let _ = MOTORS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |m| {
++            Some((m >> 8).max(u32::from(heavy)) << 8 | (m & 0xff).max(u32::from(light)))
++        });
++    }
++
++    /// Reports sent and the highest motor bytes (heavy, light) since the
++    /// last call.
++    pub(super) fn take() -> (u32, u8, u8) {
++        let m = MOTORS.swap(0, Ordering::Relaxed);
++        (REPORTS.swap(0, Ordering::Relaxed), (m >> 8) as u8, m as u8)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::trigger::{Trigger, decode, encode};
++    use super::*;
++
++    #[test]
++    fn motor_bytes_are_the_ps5s() {
++        assert_eq!(motor_byte(0), 0);
++        assert_eq!(motor_byte(0x8000), 127);
++        assert_eq!(motor_byte(u16::MAX), 255);
++        assert_eq!(motor_byte(256), 0);
++        assert_eq!(motor_byte(257), 1);
++        assert_eq!(motor_byte(514), 2);
++    }
++
++    #[test]
++    fn effects_layout() {
++        let weapon = [0x25, 0x44, 0, 7, 0, 0, 0, 0, 0, 0, 0];
++        let e = effects(
++            200,
++            100,
++            [0; 11],
++            weapon,
++            [1, 2, 3],
++            speaker::Audio::Untouched,
++        );
++        assert_eq!(e[0], 0x01 | 0x04);
++        assert_eq!(e[1], 0x40 | 0x04);
++        assert_eq!((e[2], e[3]), (100, 200));
++        assert_eq!(e[10..21], weapon);
++        assert_eq!(e[21..32], [0; 11]);
++        assert_eq!(e[36], 0);
++        assert_eq!(e[38], 0);
++        assert_eq!(e[44..47], [1, 2, 3]);
++        let quiet = effects(
++            0,
++            0,
++            [0; 11],
++            [0; 11],
++            LIGHTBAR_OFF,
++            speaker::Audio::Untouched,
++        );
++        assert_eq!(quiet[..2], [0x01, 0x40 | 0x04]);
++        assert!(quiet[2..].iter().all(|&b| b == 0));
++    }
++
++    #[test]
++    fn a_released_trigger_is_sent_off_once() {
++        let weapon = [0x25, 0x44, 0, 7, 0, 0, 0, 0, 0, 0, 0];
++        assert_eq!(resolve([0; 11], weapon), weapon);
++        assert_eq!(resolve(weapon, [0; 11]), trigger::OFF);
++        assert_eq!(resolve([0; 11], [0; 11]), [0; 11]);
++        assert_eq!(resolve(trigger::OFF, [0; 11]), [0; 11]);
++    }
++
++    #[test]
++    fn output_sends_changes_only() {
++        let mut out = Output::default();
++        let first = out.next((0, 0)).expect("the first report");
++        assert_eq!(first[..4], [0x01, 0x40, 0, 0]);
++        out.delivered();
++        assert!(out.next((0, 0)).is_none());
++        // 0x8000 is byte 127; 0x8001 is the same byte: no new report.
++        assert!(out.next((0x8000, 0)).is_some());
++        out.delivered();
++        assert!(out.next((0x8001, 0)).is_none());
++        // Refused: not again within the second.
++        assert!(out.next((0, 0)).is_some());
++        out.refused();
++        assert!(out.next((0, 0)).is_none());
++    }
++
++    #[test]
++    fn reports_frame_as_sdl() {
++        let block = effects(
++            0,
++            0,
++            trigger::OFF,
++            trigger::OFF,
++            LIGHTBAR_OFF,
++            speaker::Audio::Untouched,
++        );
++        let usb = report(&block, false);
++        assert_eq!(usb.len(), 48);
++        assert_eq!(usb[0], 0x02);
++        assert_eq!(usb[1], 0x01 | 0x04 | 0x08);
++        assert_eq!(usb[11], 0x05);
++        assert_eq!(usb[22], 0x05);
++        let bt = report(&block, true);
++        assert_eq!(bt.len(), 78);
++        assert_eq!(bt[..4], [0x31, 0x00, 0x10, 0x0d]);
++        assert_eq!(
++            u32::from_le_bytes(bt[74..].try_into().unwrap()),
++            crc32(&[&[0xa2], &bt[..74]])
++        );
++        // The IEEE check value.
++        assert_eq!(crc32(&[b"123456789"]), 0xcbf4_3926);
++    }
++
++    /// Every trigger effect the PS5 build set in the recording: (SCE mode, the
++    /// pad object's 11 parameter bytes, +0x4a8 for L2 / +0x4e0 for R2).
++    const PS5_EFFECTS: [(u32, &str); 26] = [
++        (1, "0000000000000001000000"),
++        (1, "0000000000000202010100"),
++        (1, "0001000000000001000000"),
++        (1, "0001000000000002010100"),
++        (1, "0001000000020202010100"),
++        (1, "0002000000000002010100"),
++        (1, "0003000000000202010100"),
++        (2, "0206020000000000000000"),
++        (2, "0206020000000001000000"),
++        (2, "0206020101010101010100"),
++        (3, "0004030101010101010100"),
++        (3, "00040a0101010101010100"),
++        (3, "00040d0101010101010100"),
++        (3, "00040f0101010101010100"),
++        (4, "0000000000000001000000"),
++        (4, "0000000000000002010100"),
++        (4, "0000000000000202010100"),
++        (4, "0000000000000203020200"),
++        (4, "0000000000020202010100"),
++        (4, "0000000000020302010100"),
++        (4, "0000000000020303020200"),
++        (4, "0000000002030302010100"),
++        (4, "0000000203050503020200"),
++        (4, "0101010101010101010100"),
++        (4, "0101010101010101020100"),
++        (4, "0101010101010102020100"),
++    ];
++
++    fn bytes(hex: &str) -> [u8; 16] {
++        let mut v = [0u8; 16];
++        for (i, b) in v.iter_mut().enumerate().take(hex.len() / 2) {
++            *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
++        }
++        v
++    }
++
++    /// The title's effect kind for an SCE mode (the PS5 handler `0x1685c30`).
++    fn kind(mode: u32) -> i32 {
++        match mode {
++            1 => 3,
++            2 => 4,
++            3 => 5,
++            4 => 7,
++            5 => 8,
++            6 => 9,
++            _ => unreachable!(),
++        }
++    }
++
++    #[test]
++    fn every_ps5_trigger_effect_decodes_to_its_own_parameters_and_encodes() {
++        for (mode, hex) in PS5_EFFECTS {
++            let v = bytes(hex);
++            let effect =
++                decode(kind(mode), &v).unwrap_or_else(|| panic!("mode {mode} {hex}: no effect"));
++            let expected = match mode {
++                1 => Trigger::Feedback {
++                    position: v[0],
++                    strength: v[1],
++                },
++                2 => Trigger::Weapon {
++                    start: v[0],
++                    end: v[1],
++                    strength: v[2],
++                },
++                3 => Trigger::Vibration {
++                    position: v[0],
++                    amplitude: v[1],
++                    frequency: v[2],
++                },
++                4 => Trigger::MultiFeedback(v[..10].try_into().unwrap()),
++                _ => unreachable!(),
++            };
++            assert_eq!(effect, expected, "mode {mode} {hex}");
++            // The PS5's pad library took every one of them: so must the encoder.
++            assert!(encode(effect).is_some(), "mode {mode} {hex}: refused");
++        }
++    }
++
++    #[test]
++    fn the_ps5s_vehicle_and_weapon_effects_as_bytes() {
++        let enc = |mode, hex| encode(decode(kind(mode), &bytes(hex)).unwrap()).unwrap();
++        // R2 throttle notch: one bump in zone 7 at strength 1.
++        assert_eq!(
++            enc(4, "0000000000000001000000"),
++            [0x21, 0x80, 0x00, 0, 0, 0, 0, 0, 0, 0, 0]
++        );
++        // L2 brake: zones 6-9 at 2, 3, 2, 2 (levels - 1 in 3 bits each).
++        let b = enc(4, "0000000000000203020200");
++        assert_eq!(b[..3], [0x21, 0xc0, 0x03]);
++        let packed = u32::from_le_bytes(b[3..7].try_into().unwrap());
++        assert_eq!(packed, (1 << 18) | (2 << 21) | (1 << 24) | (1 << 27));
++        // On-foot aim (L2): zones 0-9 at 1, zone 8 at 2.
++        let a = enc(4, "0101010101010101020100");
++        assert_eq!(u16::from_le_bytes([a[1], a[2]]), 0x3ff);
++        assert_eq!(u32::from_le_bytes(a[3..7].try_into().unwrap()), 1 << 24);
++        // Pistol (R2): weapon from 2 to 6 at strength 2.
++        assert_eq!(
++            enc(2, "0206020000000000000000"),
++            [0x25, 0x44, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0]
++        );
++        // Full auto (R2): vibration from zone 0, amplitude 4, at 13 Hz.
++        let f = enc(3, "00040d0101010101010100");
++        assert_eq!(f[..3], [0x26, 0xff, 0x03]);
++        assert_eq!(
++            u32::from_le_bytes(f[3..7].try_into().unwrap()),
++            (0..10).map(|z| 3u32 << (3 * z)).sum::<u32>()
++        );
++        assert_eq!(f[9], 13);
++        // Feedback at strength 0 is the release.
++        assert_eq!(enc(1, "0000000000000001000000"), trigger::OFF);
++    }
++
++    #[test]
++    fn motor_levels_as_the_ps5_sends_them() {
++        // The PS5's: (min(v, 1) * 65535 as u16) * 0xff01 >> 24, both motors
++        // the same (its pad shakes). The recording's levels: 0.199 in vehicles,
++        // 0.277, 0.379, 0.633 in crashes.
++        let ps5 = |v: f32| ((((v.min(1.0) * 65535.0) as u32 & 0xffff) * 0xff01) >> 24) as u8;
++        for v in [0.199f32, 0.277, 0.379, 0.633, 1.0, 0.0] {
++            assert_eq!(motor_byte((v.min(1.0) * 65535.0) as u16), ps5(v), "{v}");
++        }
++        // What the 2.5 log shows the title asking in vehicles (bytes 50, 50).
++        assert_eq!(ps5(0.199), 50);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/notch.rs b/crates/larp-hle/src/modules/gameinput/dualsense/notch.rs
+new file mode 100644
+index 0000000..0915a03
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/notch.rs
+@@ -0,0 +1,242 @@
++//! The R2 throttle notch in vehicles, as the PS5 build adds it.
++//!
++//! Both builds run a vehicle trigger producer each frame (Xbox
++//! `0x140d1b510`) that drives the trigger effect sources by name. On the
++//! PS5 (`sub_5B32C20`, 0x5b34543..0x5b35a0e) the source 1937662562 gives R2
++//! the "notch" profile the chooser picks for the car: one bump at 70% of
++//! the pull. The Xbox build has the source and its data, but its producer
++//! only turns the source off. The producer's one call is redirected here:
++//! the producer runs, then, while a DualSense is open, the PS5 block:
++//!
++//! - only for vehicle classes other than 8, with the producer's gate
++//!   (`0x140d1bab0`) and the vehicle's component-12 byte +0x14d (a flag
++//!   scripts set; no component counts as set). The PS5 also asks its
++//!   Adaptive Speed Limiter setting (+0x27c of its settings object), which
++//!   the Xbox build has no counterpart of: `super::limiter_setting` stands
++//!   for it, as for the limiter itself;
++//! - classes 9 to 11 take the profile as it is;
++//! - otherwise the profile holds while the vehicle's component 17 has both
++//!   words at +0x5d0/+0x5d8 set, recording the throttle each frame; without
++//!   them it holds only while the throttle stays within 0.1 of the recorded
++//!   value, and is dropped (the record reset to -1) once it moves further.
++//!
++//! The PS5 reads the throttle as its accelerate action's value; here it is
++//! the pad's right trigger after its dead zone (pad +0x4c), the trigger the
++//! notch is on.
++
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
++
++/// The producer's call in `0x140d1ab40`, and the producer.
++const CALL_SITE: usize = 0xd1_ab6a;
++const CALL: [u8; 5] = [0xe8, 0xa1, 0x09, 0x00, 0x00];
++const PRODUCER: usize = 0xd1_b510;
++/// The title functions the PS5 block calls, in the Xbox build.
++const PLAYER_VEHICLE: usize = 0x4dd_7540;
++const CONTROL_MODE: usize = 0x74_f3b0;
++const PROFILE_CHOOSER: usize = 0xd1_bc90;
++const PRODUCER_GATE: usize = 0xd1_bab0;
++const SOURCE_FIND: usize = 0xd1_b0b0;
++const SOURCE_GET: usize = 0xd1_b010;
++const COMPONENT_12: usize = 0x4ec_2d10;
++const COMPONENT_17: usize = 0x4e2_4670;
++
++/// The notch source's name, and the type its object answers to.
++const NOTCH_SOURCE: u32 = 1_937_662_562;
++const SOURCE_TYPE: u32 = 3_185_043_843;
++
++type Producer = extern "system" fn(usize, usize) -> u8;
++type Lookup = extern "system" fn(u32) -> usize;
++type Mode = extern "system" fn(usize) -> u32;
++type Chooser = extern "system" fn(usize, *mut u32, *mut u32, u8) -> u64;
++type Gate = extern "system" fn(u32, u64, u8) -> u8;
++type Find = extern "system" fn(usize, *mut [u8; 4], u32) -> u64;
++type Get = extern "system" fn(usize, *mut [usize; 2], *const [u8; 4]) -> u64;
++type IsType = extern "system" fn(usize, u32) -> u8;
++type SetKey = extern "system" fn(usize, u32);
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++/// The PS5's recorded throttle (its global 0xA97B390), f32 bits; -1 at start.
++static RECORDED: AtomicU32 = AtomicU32::new(0xbf80_0000);
++/// The pad object the title hands its apply, for its right trigger.
++static PAD: AtomicUsize = AtomicUsize::new(0);
++/// The last frame's decision, for `LARP_DS_LOG`.
++static APPLIED: AtomicBool = AtomicBool::new(false);
++
++/// Redirects the producer's call.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    BASE.store(base, Ordering::Release);
++    // SAFETY: the caller's; the call is compared first.
++    unsafe { larp_loader::call_site(base + CALL_SITE, &CALL, producer as *const () as usize) }
++        .map_err(|e| e.to_string())
++}
++
++/// Records the pad object the title hands its effect apply.
++pub(super) fn set_pad(pad: usize) {
++    PAD.store(pad, Ordering::Relaxed);
++}
++
++/// The right trigger now (-1 without a pad) and whether the notch held in
++/// the last vehicle frame.
++pub(super) fn state() -> (f32, bool) {
++    (throttle(), APPLIED.load(Ordering::Relaxed))
++}
++
++/// What the PS5 block decides for one frame: whether the notch profile is
++/// applied. `recorded` is its stored throttle.
++fn decide(class: u8, gated: bool, geared: bool, throttle: f32, recorded: &mut f32) -> bool {
++    if !gated {
++        return false;
++    }
++    if (9..=11).contains(&class) {
++        return true;
++    }
++    if geared {
++        *recorded = throttle;
++        return true;
++    }
++    // As compared there: on while recorded + 0.1 > throttle > recorded - 0.1.
++    if *recorded + 0.1 > throttle && throttle > *recorded - 0.1 {
++        return true;
++    }
++    *recorded = -1.0;
++    false
++}
++
++/// The right trigger, 0..1 after the pad's dead zone, or -1 (the PS5's
++/// value when it cannot read the control) without a pad.
++fn throttle() -> f32 {
++    let pad = PAD.load(Ordering::Relaxed);
++    if pad == 0 {
++        return -1.0;
++    }
++    // SAFETY: the pad object the title passed its apply; it outlives play.
++    let v = unsafe { std::ptr::read_volatile((pad + 0x4c) as *const f32) };
++    if v.is_finite() {
++        v.clamp(-1.0, 1.0)
++    } else {
++        -1.0
++    }
++}
++
++fn at<T>(offset: usize) -> T {
++    let address = BASE.load(Ordering::Acquire) + offset;
++    // SAFETY: `T` is the type of the title function at `offset` (above).
++    unsafe { std::mem::transmute_copy(&address) }
++}
++
++extern "system" fn producer(owner: usize, player: usize) -> u8 {
++    let result = at::<Producer>(PRODUCER)(owner, player);
++    if super::limiter_setting() {
++        // SAFETY: where the title calls its producer, with its arguments.
++        unsafe { notch(owner, player) };
++    }
++    result
++}
++
++/// The PS5 block for the notch source, after the producer.
++///
++/// # Safety
++/// `owner` and `player` are what the title passes its vehicle producer.
++unsafe fn notch(owner: usize, player: usize) {
++    if owner == 0 || player == 0 {
++        return;
++    }
++    // SAFETY (whole block): the reads follow the producer's own; the calls
++    // are the title functions it and the PS5 block call, on the title's
++    // thread, with the arguments they get there.
++    unsafe {
++        let player_id = *((player + 156) as *const u32);
++        let holder = at::<Lookup>(PLAYER_VEHICLE)(player_id);
++        if holder == 0 || *((holder + 16) as *const u8) & 0x20 == 0 {
++            return;
++        }
++        let vehicle = *((holder + 2200) as *const usize);
++        if vehicle == 0 {
++            return;
++        }
++        let class = *((vehicle + 250) as *const u8);
++        if class == 8 {
++            return;
++        }
++        let vehicle_id = *((vehicle + 156) as *const u32);
++        let mode = at::<Mode>(CONTROL_MODE)(player);
++        let simple = (mode & !2) == 0 || mode == 3;
++        let (mut key, mut other) = (0u32, 0u32);
++        at::<Chooser>(PROFILE_CHOOSER)(vehicle, &mut key, &mut other, u8::from(simple));
++        let gate = at::<Gate>(PRODUCER_GATE)(player_id, u64::from(vehicle_id), class) != 0;
++        let flagged = match at::<Lookup>(COMPONENT_12)(vehicle_id) {
++            0 => true,
++            c => *((c + 0x14d) as *const u8) != 0,
++        };
++        let geared = match at::<Lookup>(COMPONENT_17)(vehicle_id) {
++            0 => false,
++            c => *((c + 0x5d0) as *const u16) != 0xffff && *((c + 0x5d8) as *const u16) != 0xffff,
++        };
++        let mut recorded = f32::from_bits(RECORDED.load(Ordering::Relaxed));
++        let apply = decide(class, gate && flagged, geared, throttle(), &mut recorded);
++        RECORDED.store(recorded.to_bits(), Ordering::Relaxed);
++        APPLIED.store(apply, Ordering::Relaxed);
++
++        let registry = owner + 704;
++        let mut handle = [0u8; 4];
++        at::<Find>(SOURCE_FIND)(registry, &mut handle, NOTCH_SOURCE);
++        if handle[2] == 0 || u16::from_le_bytes([handle[0], handle[1]]) == 0 {
++            return;
++        }
++        let key_handle = [handle[0], handle[1], handle[2], 0];
++        let mut got = [0usize; 2];
++        at::<Get>(SOURCE_GET)(registry, &mut got, &key_handle);
++        let (refs, source) = (got[0], got[1]);
++        if source == 0 {
++            return;
++        }
++        let table = *(source as *const *const usize);
++        let is_type: IsType = std::mem::transmute(*table);
++        let busy = &*((owner + 744) as *const AtomicI32);
++        if is_type(source, SOURCE_TYPE) != 0 {
++            busy.fetch_add(1, Ordering::SeqCst);
++            (*(refs as *const AtomicI32)).fetch_sub(1, Ordering::SeqCst);
++            if apply {
++                let set_key: SetKey = std::mem::transmute(*table.add(10));
++                set_key(source, key);
++            } else {
++                *((source + 24) as *mut u8) = 0;
++            }
++            busy.fetch_sub(1, Ordering::SeqCst);
++        } else {
++            (*(refs as *const AtomicI32)).fetch_sub(1, Ordering::SeqCst);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn decisions() {
++        let mut r = -1.0;
++        // Gate off: nothing applied, record kept.
++        assert!(!decide(0, false, true, 0.5, &mut r));
++        assert_eq!(r, -1.0);
++        // Classes 9..11 take the profile as it is.
++        assert!(decide(10, true, false, 0.9, &mut r));
++        assert_eq!(r, -1.0);
++        // Geared: applied, throttle recorded.
++        assert!(decide(0, true, true, 0.4, &mut r));
++        assert_eq!(r, 0.4);
++        // Not geared: holds within 0.1 of the record...
++        assert!(decide(0, true, false, 0.45, &mut r));
++        assert!(decide(0, true, false, 0.35, &mut r));
++        // ...and drops (record reset) once further.
++        assert!(!decide(0, true, false, 0.55, &mut r));
++        assert_eq!(r, -1.0);
++        assert!(!decide(0, true, false, 0.0, &mut r));
++        // At rest with a reset record: -1 is within reach only of -1.
++        assert!(decide(0, true, false, -1.0, &mut r));
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/rumble.rs b/crates/larp-hle/src/modules/gameinput/dualsense/rumble.rs
+new file mode 100644
+index 0000000..15a0c22
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/rumble.rs
+@@ -0,0 +1,250 @@
++//! The motor levels as the PS5 build makes them.
++//!
++//! Both builds compute the title's rumble the same way up to three small
++//! functions, which split a strength between the two motors for the pad of
++//! their platform. Each is replaced at its entry by one that splits as the
++//! PS5 build does while a DualSense is open, and as the Xbox build does
++//! otherwise:
++//!
++//! - the curve `0x1443a2ba0` (two callers: the single-strength rumble
++//!   emitter `0x1441c5e30`, and the scripts' pad shake `0x142233d50`, whose
++//!   strength is the script's 0..256 / 256). Strength `v`, clamped to 0..1:
++//!   - PS5 (`sub_8B31570`): below 0.1 only the light motor, at
++//!     `5.8333 v + 0.41667`; from 0.1 the heavy motor at `0.925 v + 0.075`,
++//!     and from 0.9 the light one at full as well;
++//!   - Xbox: the light motor at `0.996 v + 0.004`; from 0.5 the heavy one
++//!     at `0.8 v + 0.2`; above 0.9 the light one at the function's 250;
++//! - the pad-shake helper `0x14112d920` (28 callers: vehicles, weapons,
++//!   impacts), duration, intensity and delay, levels of 256:
++//!   - PS5 (`0x270f220`): both motors at `254 v + 1`;
++//!   - Xbox: below 0.2 the light motor only, at `249 v + 1`; from 0.2 the
++//!     heavy one at `160 v + 40`; above 0.9 the light one at 250;
++//! - its copy `0x142234860`, with no delay, whose only caller (`0x140538ba0`)
++//!   plays the Xbox build's rumble tracks: envelopes some sounds carry for
++//!   its motors (engine, driving, burnout). The PS5 build reads none of
++//!   them for its motors (its control update has no such call; its pad
++//!   plays the sounds' haptics instead), so with a DualSense they are
++//!   dropped.
++//!
++//! The helpers hand their levels to the title's two-motor submit
++//! (`0x14112d9d0`) as the originals do.
++
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
++
++const CURVE: usize = 0x43a_2ba0;
++/// `vmovss xmm0, [rip+..]; vxorps xmm2, xmm2, xmm2; vminss xmm0, xmm0, xmm1`.
++const CURVE_ENTRY: [u8; 16] = [
++    0xc5, 0xfa, 0x10, 0x05, 0x30, 0x43, 0xc2, 0x01, 0xc5, 0xe8, 0x57, 0xd2, 0xc5, 0xfa, 0x5d, 0xc1,
++];
++const SHAKE: usize = 0x112_d920;
++/// `sub rsp, 0x38; vmulss xmm0, xmm1, [rip+..]`.
++const SHAKE_ENTRY: [u8; 12] = [
++    0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x64, 0xa8, 0x71, 0x05,
++];
++const TRACKS: usize = 0x223_4860;
++const TRACKS_ENTRY: [u8; 12] = [
++    0x48, 0x83, 0xec, 0x38, 0xc5, 0xf2, 0x59, 0x05, 0x24, 0x39, 0x61, 0x04,
++];
++/// The two-motor submit and the pad-shake manager the helpers hand it.
++const SUBMIT: usize = 0x112_d9d0;
++const MANAGER: usize = 0xab7_78d0;
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++/// Rumble-track calls dropped since the last [`tracks_dropped`], and the
++/// strongest of them (f32 bits).
++static DROPPED: AtomicU32 = AtomicU32::new(0);
++static DROPPED_MAX: AtomicU32 = AtomicU32::new(0);
++
++/// Puts the three functions in place.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    BASE.store(base, Ordering::Release);
++    let functions = [
++        (CURVE, &CURVE_ENTRY[..], curve as *const () as usize),
++        (SHAKE, &SHAKE_ENTRY[..], shake as *const () as usize),
++        (TRACKS, &TRACKS_ENTRY[..], tracks as *const () as usize),
++    ];
++    // All or none: each entry is compared before any is written.
++    // SAFETY: the caller's; mapped code.
++    if let Some(&(rva, ..)) = functions
++        .iter()
++        .find(|(rva, entry, _)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, entry.len()) } != *entry)
++    {
++        return Err(format!("title+{rva:#x} is not the expected code"));
++    }
++    for (rva, entry, hook) in functions {
++        // SAFETY: the caller's; the entry was compared above.
++        unsafe { larp_loader::replace(base + rva, entry, hook) }
++            .map_err(|e| format!("title+{rva:#x}: {e}"))?;
++    }
++    Ok(())
++}
++
++/// The PS5's split of strength `x`: (heavy, light).
++fn ps5_split(x: f32) -> (f32, f32) {
++    let v = if x.is_nan() || x < 0.0 {
++        0.0
++    } else {
++        x.min(1.0)
++    };
++    if v == 0.0 {
++        (0.0, 0.0)
++    } else if v < 0.1 {
++        (0.0, v * 5.833_333_5 + 0.416_666_7)
++    } else if v < 0.9 {
++        (v * 0.925 + 0.075, 0.0)
++    } else {
++        (v * 0.925 + 0.075, 1.0)
++    }
++}
++
++/// The Xbox build's split, exactly as `0x1443a2ba0` makes it: (heavy,
++/// light). Above 0.9 the light level is its own 250 (full once clamped).
++fn xbox_split(x: f32) -> (f32, f32) {
++    let v = if x.is_nan() || x < 0.0 {
++        0.0
++    } else {
++        x.min(1.0)
++    };
++    if v == 0.0 {
++        (0.0, 0.0)
++    } else if v < 0.5 {
++        (0.0, v.mul_add(0.996, 0.004))
++    } else if v > 0.9 {
++        (v.mul_add(0.8, 0.2), 250.0)
++    } else {
++        (v.mul_add(0.8, 0.2), v.mul_add(0.996, 0.004))
++    }
++}
++
++/// In place of the curve: the two-motor object in `rcx`, the strength in
++/// `xmm1`; light level at +0x10, heavy at +0x14, as the original writes
++/// them (it writes nothing else and uses no other register).
++extern "system" fn curve(object: *mut u8, strength: f32) {
++    let (heavy, light) = if super::active() {
++        ps5_split(strength)
++    } else {
++        xbox_split(strength)
++    };
++    // SAFETY: the title's two-motor object.
++    unsafe {
++        std::ptr::write_unaligned(object.add(0x10).cast::<f32>(), light);
++        std::ptr::write_unaligned(object.add(0x14).cast::<f32>(), heavy);
++    }
++}
++
++/// The PS5's pad-shake levels for intensity `v`: (heavy, light) of 256,
++/// `min(v, 1) * 254 + 1` (a negative intensity as 0).
++fn ps5_shake(v: f32) -> (i32, i32) {
++    let level = if v.is_nan() || v < 0.0 {
++        1
++    } else {
++        v.min(1.0).mul_add(254.0, 1.0) as i32
++    };
++    (level, level)
++}
++
++/// The Xbox build's, exactly as `0x14112d920` makes them.
++fn xbox_shake(v: f32) -> (i32, i32) {
++    let v = if v.is_nan() || v < 0.0 {
++        0.0
++    } else {
++        v.min(1.0)
++    };
++    if v == 0.0 {
++        return (0, 0);
++    }
++    let light = v.mul_add(249.0, 1.0) as i32;
++    if v < 0.2 {
++        (0, light)
++    } else if v > 0.9 {
++        (v.mul_add(160.0, 40.0) as i32, 250)
++    } else {
++        (v.mul_add(160.0, 40.0) as i32, light)
++    }
++}
++
++/// The title's submit: manager; heavy motor's duration and level; light
++/// motor's; delay.
++fn submit(duration: i32, (heavy, light): (i32, i32), delay: i32) -> usize {
++    let base = BASE.load(Ordering::Acquire);
++    // SAFETY: the title's function, called as the helpers call it.
++    let submit: extern "system" fn(usize, i32, i32, i32, i32, i32) -> usize =
++        unsafe { std::mem::transmute(base + SUBMIT) };
++    submit(base + MANAGER, duration, heavy, duration, light, delay)
++}
++
++/// In place of the pad-shake helper: duration (ms), intensity, delay.
++extern "system" fn shake(duration: i32, intensity: f32, delay: i32) -> usize {
++    let levels = if super::active() {
++        ps5_shake(intensity)
++    } else {
++        xbox_shake(intensity)
++    };
++    submit(duration, levels, delay)
++}
++
++/// In place of its copy, the rumble tracks' way to the motors.
++extern "system" fn tracks(duration: i32, intensity: f32) -> usize {
++    if super::active() {
++        DROPPED.fetch_add(1, Ordering::Relaxed);
++        if intensity > 0.0 {
++            DROPPED_MAX.fetch_max(intensity.to_bits(), Ordering::Relaxed);
++        }
++        return 0;
++    }
++    submit(duration, xbox_shake(intensity), 0)
++}
++
++/// Rumble-track calls dropped since the last call, and the strongest
++/// (for `LARP_DS_LOG`).
++pub(super) fn tracks_dropped() -> (u32, f32) {
++    (
++        DROPPED.swap(0, Ordering::Relaxed),
++        f32::from_bits(DROPPED_MAX.swap(0, Ordering::Relaxed)),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn shake_levels() {
++        assert_eq!(xbox_shake(0.0), (0, 0));
++        assert_eq!(xbox_shake(0.02), (0, 5));
++        assert_eq!(xbox_shake(0.5), (120, 125));
++        assert_eq!(xbox_shake(0.95), (192, 250));
++        assert_eq!(xbox_shake(-1.0), (0, 0));
++        assert_eq!(ps5_shake(0.02), (6, 6));
++        assert_eq!(ps5_shake(0.5), (128, 128));
++        assert_eq!(ps5_shake(2.0), (255, 255));
++        assert_eq!(ps5_shake(0.0), (1, 1));
++        assert_eq!(ps5_shake(-1.0), (1, 1));
++    }
++
++    #[test]
++    fn splits() {
++        // A script's pad shake of 2 (of 256): ~1% of the light motor on the
++        // Xbox curve, ~46% on the PS5's.
++        let v = 2.0 / 256.0;
++        let (h, l) = xbox_split(v);
++        assert_eq!(h, 0.0);
++        assert!((l - 0.01178).abs() < 1e-4);
++        let (h, l) = ps5_split(v);
++        assert_eq!(h, 0.0);
++        assert!((l - 0.4622).abs() < 1e-3);
++        assert_eq!(xbox_split(0.95), (0.95f32.mul_add(0.8, 0.2), 250.0));
++        assert_eq!(xbox_split(f32::NAN), (0.0, 0.0));
++        assert_eq!(ps5_split(0.0), (0.0, 0.0));
++        let (h, l) = ps5_split(0.5);
++        assert!((h - 0.5375).abs() < 1e-6);
++        assert_eq!(l, 0.0);
++        let (h, l) = ps5_split(2.0);
++        assert!((h - 1.0).abs() < 1e-6);
++        assert_eq!(l, 1.0);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/speaker.rs b/crates/larp-hle/src/modules/gameinput/dualsense/speaker.rs
+new file mode 100644
+index 0000000..ad5e5ab
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/speaker.rs
+@@ -0,0 +1,525 @@
++//! The DualSense's speaker, as the PS5 build drives it.
++//!
++//! The PS5 build makes one more mix group than the Xbox build: `Pad`, mono,
++//! made and registered just before `PadHaptics` (PS5 `0x2ddb4c0`, its
++//! group kept at +0x3cd38 of the mix manager and its index at `0xe7a7dc6`).
++//! A sound whose output selector is 6 goes there: the selector's group is
++//! `Pad` (both of the routing's lookup tables, `0x9d47694` and `0x9d476c8`),
++//! and its send is one mono send at twice the voice's gain, with no pan
++//! (`0x1c5eb97`), before the haptics a flagged sound also gets. Each mixer
++//! frame the output stage hands the group's 256 samples, clamped to -1..1,
++//! to the pad's speaker port (`0x8388301`; the recording: mono, in the first
++//! 256 floats of the port's buffer, the phone's sounds, a call, the police
++//! radio). Where the pad has no speaker the routing puts selector 6 on
++//! selector 2's group, the television's (PS5 and Xbox alike, `0x144de67b0`).
++//!
++//! The Xbox build makes no `Pad` group, and its routing always takes that
++//! fallback; its selector-6 case keeps only the haptics. Here, while a
++//! DualSense is open and its USB audio is playing:
++//!
++//! - `Pad` is made and registered before `PadHaptics`, as on the PS5 (the
++//!   call to `PadHaptics`' maker in the audio set-up, `0x141d2dd9d`);
++//! - the fallback leaves selector 6 alone (`0x144de69cf`);
++//! - the selector's group lookup (`0x144de7250`, called at `0x144de6ab3`)
++//!   gives `Pad` for selector 6;
++//! - the selector-6 case (`0x144de6bc0`) makes the PS5's send with the
++//!   title's own send (`0x144de7800`: group, gain, the voice's sends, the
++//!   channel) before the haptics;
++//! - the group's frame is taken at the mixer's output step (`haptics`) and
++//!   played on the speaker: the pad's 4-channel USB audio, channel 2, with
++//!   the pad's output path set to its speaker (`set_report`).
++//!
++//! The same voice also goes to the television as it goes there without
++//! the speaker: the routing's send for its group (`0x144de7060`: the group
++//! selector 2 looks up, the voice's gain, its pan from the routing's frame,
++//! its sends), so the phone, calls and the police radio are heard from the
++//! pad and the television at once. The television's send is never left
++//! out: with the speaker off, not playing or not there, selector 6 goes to
++//! the television alone, as on a PS5 whose pad has no speaker.
++//! `LARP_DS_SPEAKER=0` turns off only the pad's speaker; the sounds stay on
++//! the television.
++
++use std::collections::VecDeque;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
++
++use super::super::lock;
++use super::haptics::{
++    FRAME, GROUP_BUFFERS, GROUP_CHANNELS, GROUP_COUNT, GROUP_SIZE, GROUPS, MANAGER,
++};
++
++/// The call to `PadHaptics`' maker in the audio set-up.
++const MAKERS_CALL: usize = 0x1d2_dd9d;
++const MAKERS_CALL_BYTES: [u8; 5] = [0xe8, 0x2e, 0x52, 0xf8, 0x03];
++const PAD_HAPTICS_MAKER: usize = 0x5cb_2fd0;
++/// The mix manager's group maker and its registration.
++const MAKE_GROUP: usize = 0x180_e380;
++const REGISTER_GROUP: usize = 0x58f_baa0;
++/// In the manager: the room for groups (u32, beside the count of groups
++/// made), and the registered groups' count (of 18 places from +0x1240).
++const GROUP_ROOM: usize = 0x10;
++const REGISTERED: usize = 0x12d0;
++const REGISTER_ROOM: u32 = 18;
++
++/// The routing's fallback, `mov edi, 2` (the voice's selector 6 made 2).
++const FALLBACK: usize = 0x4de_69cf;
++const FALLBACK_BYTES: [u8; 5] = [0xbf, 0x02, 0x00, 0x00, 0x00];
++/// The selector's group lookup and its call in the routing.
++const LOOKUP: usize = 0x4de_7250;
++const LOOKUP_CALL: usize = 0x4de_6ab3;
++const LOOKUP_CALL_BYTES: [u8; 5] = [0xe8, 0x98, 0x07, 0x00, 0x00];
++/// The routing's `je` to its selector-6 case, and the case.
++const SELECTOR_6: usize = 0x4de_6bc0;
++const SELECTOR_6_BYTES: [u8; 6] = [0x0f, 0x84, 0xf6, 0x03, 0x00, 0x00];
++const SELECTOR_6_CASE: usize = 0x4de_6fbc;
++/// The title's single-channel send: group (ecx), gain (xmm1), the voice's
++/// sends (r8), the channel (r9d); its first bytes.
++const SEND: usize = 0x4de_7800;
++const SEND_ENTRY: [u8; 8] = [0x48, 0x83, 0xec, 0x48, 0x83, 0xf9, 0xff, 0x74];
++
++/// The routing's send to a group with the voice's pan: group (ecx), gain
++/// (xmm1), the pan (r8: four vectors in the routing's frame at +0x50), the
++/// voice's sends (r9); its first bytes.
++const PAN_SEND: usize = 0x4de_7060;
++const PAN_SEND_ENTRY: [u8; 8] = [0x83, 0xf9, 0xff, 0x74, 0x3d, 0xc4, 0xe2, 0x79];
++
++/// The most samples kept waiting (50 ms).
++const BACKLOG: usize = 2400;
++
++/// The output report's audio fields (SDL's `DS5EffectsState_t`): the
++/// enable bits for the speaker's volume (0x20) and the audio control
++/// (0x80) in byte 0, the speaker's volume (byte 5), and the output path
++/// (bits 4-5 of byte 7): 3, the right channel on the speaker.
++const ENABLE_SPEAKER_VOLUME: u8 = 0x20;
++const ENABLE_AUDIO_CONTROL: u8 = 0x80;
++const SPEAKER_VOLUME: u8 = 0x64;
++const PATH_SPEAKER: u8 = 0x30;
++
++static BASE: AtomicUsize = AtomicUsize::new(0);
++static INSTALLED: AtomicBool = AtomicBool::new(false);
++/// `Pad`: the group and its index (-1 until made).
++static GROUP: AtomicUsize = AtomicUsize::new(0);
++static GROUP_ID: AtomicI32 = AtomicI32::new(-1);
++/// Read by the fallback's stub: 1 while selector 6 goes to `Pad`; and
++/// whether it ever did.
++static ROUTED: AtomicU32 = AtomicU32::new(0);
++static EVER: AtomicBool = AtomicBool::new(false);
++/// The selector's group lookup in the image, for [`stub`].
++static LOOKUP_AT: AtomicUsize = AtomicUsize::new(0);
++static SEND_AT: AtomicUsize = AtomicUsize::new(0);
++static PAN_SEND_AT: AtomicUsize = AtomicUsize::new(0);
++/// The television's group for the voice being routed to `Pad` (-1: none),
++/// set by [`group_for`] just before [`selector_6`] reads
++/// it in the same routing call.
++static TV_GROUP: AtomicI32 = AtomicI32::new(-1);
++static CASE_AT: AtomicUsize = AtomicUsize::new(0);
++/// The group's samples from the mixer to the player.
++static RING: Mutex<VecDeque<f32>> = Mutex::new(VecDeque::new());
++
++/// `LARP_DS_SPEAKER=0` leaves the speaker out.
++fn enabled() -> bool {
++    std::env::var("LARP_DS_SPEAKER").map_or(true, |v| v.trim() != "0")
++}
++
++/// Places the hooks.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    if !enabled() {
++        return Err("off (LARP_DS_SPEAKER=0); selector 6 stays on the television".into());
++    }
++    // All or none: every site is compared before any is written.
++    let sites: [(usize, &[u8]); 6] = [
++        (MAKERS_CALL, &MAKERS_CALL_BYTES),
++        (FALLBACK, &FALLBACK_BYTES),
++        (LOOKUP_CALL, &LOOKUP_CALL_BYTES),
++        (SELECTOR_6, &SELECTOR_6_BYTES),
++        (SEND, &SEND_ENTRY),
++        (PAN_SEND, &PAN_SEND_ENTRY),
++    ];
++    for (rva, bytes) in sites {
++        // SAFETY: the caller's; mapped code.
++        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, bytes.len()) } != bytes {
++            return Err(format!("title+{rva:#x} is not the expected code"));
++        }
++    }
++    BASE.store(base, Ordering::Release);
++    LOOKUP_AT.store(base + LOOKUP, Ordering::Release);
++    SEND_AT.store(base + SEND, Ordering::Release);
++    PAN_SEND_AT.store(base + PAN_SEND, Ordering::Release);
++    CASE_AT.store(base + SELECTOR_6_CASE, Ordering::Release);
++    lock(&RING).reserve(BACKLOG);
++    // SAFETY: the caller's; each site was compared above.
++    unsafe {
++        larp_loader::call_site(
++            base + MAKERS_CALL,
++            &MAKERS_CALL_BYTES,
++            make_groups as *const () as usize,
++        )
++        .map_err(|e| format!("the group makers: {e}"))?;
++        larp_loader::call_stub(base + FALLBACK, &FALLBACK_BYTES, &fallback_stub())
++            .map_err(|e| format!("the routing's fallback: {e}"))?;
++        larp_loader::call_site(
++            base + LOOKUP_CALL,
++            &LOOKUP_CALL_BYTES,
++            group_for as *const () as usize,
++        )
++        .map_err(|e| format!("the group lookup: {e}"))?;
++        larp_loader::jump_site(
++            base + SELECTOR_6,
++            &SELECTOR_6_BYTES,
++            selector_6 as *const () as usize,
++        )
++        .map_err(|e| format!("the selector-6 case: {e}"))?;
++    }
++    INSTALLED.store(true, Ordering::Release);
++    Ok(())
++}
++
++/// In place of `mov edi, 2`: 6 (the voice's own selector) while selector 6
++/// goes to `Pad`, else 2; every other register and the flags as they were.
++fn fallback_stub() -> Vec<u8> {
++    let mut code = vec![0x50, 0x9c]; // push rax; pushfq
++    code.extend_from_slice(&[0x48, 0xb8]); // mov rax, &ROUTED
++    code.extend_from_slice(&(&ROUTED as *const AtomicU32 as u64).to_le_bytes());
++    code.extend_from_slice(&[0x83, 0x38, 0x00]); // cmp dword [rax], 0
++    code.extend_from_slice(&[0xbf, 0x02, 0x00, 0x00, 0x00]); // mov edi, 2
++    code.extend_from_slice(&[0x74, 0x05]); // je +5
++    code.extend_from_slice(&[0xbf, 0x06, 0x00, 0x00, 0x00]); // mov edi, 6
++    code.extend_from_slice(&[0x9d, 0x58, 0xc3]); // popfq; pop rax; ret
++    code
++}
++
++/// In place of the call to `PadHaptics`' maker: `Pad` first, as the PS5
++/// makes it (`0x2ddb4c0`: one channel, then registered), then `PadHaptics`.
++extern "system" fn make_groups() {
++    let base = BASE.load(Ordering::Acquire);
++    // SAFETY: the title's mix manager, during its audio set-up, on its
++    // thread; its maker and registration with the PS5's arguments.
++    unsafe {
++        let manager = *((base + MANAGER) as *const usize);
++        if manager != 0 {
++            let room = *((manager + GROUP_ROOM) as *const u32);
++            let made = *((manager + GROUP_COUNT) as *const u32);
++            let registered = *((manager + REGISTERED) as *const u32);
++            if made < room && registered < REGISTER_ROOM {
++                let make: extern "system" fn(usize, *const u8, u32, u8, u8, i32) -> usize =
++                    std::mem::transmute(base + MAKE_GROUP);
++                let register: extern "system" fn(usize, usize) =
++                    std::mem::transmute(base + REGISTER_GROUP);
++                let group = make(manager, c"Pad".as_ptr().cast(), 1, 1, 0, -1);
++                let groups = *((manager + GROUPS) as *const usize);
++                if let Some(id) = index(group, groups) {
++                    register(manager, group);
++                    GROUP.store(group, Ordering::Release);
++                    GROUP_ID.store(id, Ordering::Release);
++                    tracing::info!(group = id, "DualSense: speaker: the PS5's Pad group made");
++                }
++            } else {
++                tracing::warn!(
++                    made,
++                    room,
++                    registered,
++                    "DualSense: speaker: no room for the Pad group; selector 6 stays on the television"
++                );
++            }
++        }
++        let original: extern "system" fn() = std::mem::transmute(base + PAD_HAPTICS_MAKER);
++        original();
++    }
++}
++
++/// A group's index among the manager's groups (`0x144eef150`).
++fn index(group: usize, groups: usize) -> Option<i32> {
++    let offset = group.checked_sub(groups).filter(|_| groups != 0)?;
++    (offset % GROUP_SIZE == 0)
++        .then(|| i32::try_from(offset / GROUP_SIZE).ok())
++        .flatten()
++}
++
++/// In place of the routing's call to the selector's group lookup: `Pad` for
++/// selector 6 while it is routed there, as the PS5's tables give it.
++extern "system" fn group_for(engine: usize, selector: u32, flag: u8) -> i32 {
++    // SAFETY: the lookup as it was, with its arguments.
++    let original: extern "system" fn(usize, u32, u8) -> i32 =
++        unsafe { std::mem::transmute(LOOKUP_AT.load(Ordering::Relaxed)) };
++    let id = GROUP_ID.load(Ordering::Relaxed);
++    if selector == 6 && id >= 0 && ROUTED.load(Ordering::Relaxed) != 0 {
++        // The television's group as the voice would have it without the
++        // speaker (selector 2, the fallback's), for its second send.
++        TV_GROUP.store(original(engine, 2, flag), Ordering::Relaxed);
++        return id;
++    }
++    original(engine, selector, flag)
++}
++
++/// The routing's selector-6 case, entered from its `je`: when the voice's
++/// group (r15d) is `Pad`, the PS5's send, `0x144de7800(Pad, 2 x gain
++/// (xmm6), the voice's sends (rdi), channel 0)`, and the television's, the
++/// routing's own send for selector 2's group, `0x144de7060(TV, gain (xmm6),
++/// the voice's pan (the routing's frame +0x50), the voice's sends (rdi))`,
++/// as the voice gets without the speaker; then the case as it was (the
++/// haptics of a flagged sound). The sends use only registers the case sets
++/// before it reads them (callee-saved: r14, r15, rbx, rdi, xmm6); the stack
++/// stays 16-aligned for the calls.
++#[unsafe(naked)]
++extern "system" fn selector_6() {
++    core::arch::naked_asm!(
++        "cmp r15d, dword ptr [rip + {id}]",
++        "jne 2f",
++        "sub rsp, 0x20",
++        "mov ecx, r15d",
++        "vaddss xmm1, xmm6, xmm6",
++        "mov r8, rdi",
++        "xor r9d, r9d",
++        "call qword ptr [rip + {send}]",
++        "mov ecx, dword ptr [rip + {tv}]",
++        "cmp ecx, -1",
++        "je 3f",
++        "vmovaps xmm1, xmm6",
++        "lea r8, [rsp + 0x70]",
++        "mov r9, rdi",
++        "call qword ptr [rip + {pan_send}]",
++        "3:",
++        "add rsp, 0x20",
++        "2:",
++        "jmp qword ptr [rip + {case}]",
++        id = sym GROUP_ID,
++        send = sym SEND_AT,
++        tv = sym TV_GROUP,
++        pan_send = sym PAN_SEND_AT,
++        case = sym CASE_AT,
++    )
++}
++
++/// Whether selector 6 goes to `Pad` now, and the report's audio fields: set
++/// by the player while it plays the pad's USB audio (the speaker's
++/// channel), cleared when it stops.
++pub(super) fn route(on: bool) {
++    let on = on && INSTALLED.load(Ordering::Acquire) && GROUP_ID.load(Ordering::Acquire) >= 0;
++    if ROUTED.swap(u32::from(on), Ordering::AcqRel) != u32::from(on) {
++        if on {
++            EVER.store(true, Ordering::Relaxed);
++            tracing::info!(
++                "DualSense: speaker: selector 6 (phone, calls, radio) on the pad's speaker and the television, as on the PS5"
++            );
++        } else {
++            lock(&RING).clear();
++        }
++    }
++}
++
++/// Whether the speaker is playing (the report then carries its fields).
++pub(super) fn routed() -> bool {
++    ROUTED.load(Ordering::Relaxed) != 0
++}
++
++/// What the report says of the pad's audio.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(super) enum Audio {
++    /// Nothing: the pad's audio as it is.
++    Untouched,
++    /// The speaker's volume, and the output path to the speaker.
++    Speaker,
++    /// The output path back to the pad's own (headphones), once the speaker
++    /// is done with.
++    Restored,
++}
++
++/// The report's audio for now, after `before`: the speaker while it plays,
++/// its path given back once when it stops (or on the way out, `ending`, if
++/// it ever played), and otherwise nothing.
++pub(super) fn audio(before: Audio, ending: bool) -> Audio {
++    if !ending && routed() {
++        Audio::Speaker
++    } else if before == Audio::Speaker || ending && EVER.load(Ordering::Relaxed) {
++        Audio::Restored
++    } else {
++        Audio::Untouched
++    }
++}
++
++/// The report's audio fields for `audio`.
++pub(super) fn set_report(e: &mut [u8], audio: Audio) {
++    match audio {
++        Audio::Untouched => {}
++        Audio::Speaker => {
++            e[0] |= ENABLE_AUDIO_CONTROL | ENABLE_SPEAKER_VOLUME;
++            e[5] = SPEAKER_VOLUME;
++            e[7] = (e[7] & !0x30) | PATH_SPEAKER;
++        }
++        Audio::Restored => {
++            e[0] |= ENABLE_AUDIO_CONTROL;
++            e[7] &= !0x30;
++        }
++    }
++}
++
++/// At the mixer's output step: whether `group` is `Pad`.
++pub(super) fn is_pad(group: usize) -> bool {
++    group != 0 && GROUP.load(Ordering::Relaxed) == group
++}
++
++/// Copies `Pad`'s frame (channel 1, clamped as the PS5 clamps it) into the
++/// ring, while routed.
++///
++/// # Safety
++/// `group` is `Pad`, in its output step.
++pub(super) unsafe fn take(group: usize) {
++    if !routed() {
++        return;
++    }
++    // SAFETY: the group's first channel buffer, of FRAME floats.
++    unsafe {
++        if *((group + GROUP_CHANNELS) as *const u32) == 0 {
++            return;
++        }
++        let samples = *((group + GROUP_BUFFERS) as *const *const f32);
++        if samples.is_null() {
++            return;
++        }
++        let samples = std::slice::from_raw_parts(samples, FRAME);
++        let mut ring = lock(&RING);
++        if ring.is_empty() && samples.iter().all(|&s| s == 0.0) {
++            return;
++        }
++        if super::logging() {
++            stats::input(samples);
++        }
++        ring.extend(samples.iter().map(|&s| {
++            if s.is_finite() {
++                s.clamp(-1.0, 1.0)
++            } else {
++                0.0
++            }
++        }));
++        let over = ring.len().saturating_sub(BACKLOG);
++        if over > 0 {
++            ring.drain(..over);
++            stats::DROPPED.fetch_add(over as u64, Ordering::Relaxed);
++        }
++    }
++}
++
++/// Fills `out` from the oldest samples, as far as there are: how many.
++pub(super) fn drain_into(out: &mut [f32]) -> usize {
++    let mut ring = lock(&RING);
++    let n = out.len().min(ring.len());
++    for (slot, s) in out.iter_mut().zip(ring.drain(..n)) {
++        *slot = s;
++    }
++    n
++}
++
++/// Samples waiting.
++pub(super) fn queued() -> usize {
++    lock(&RING).len()
++}
++
++/// Drops the oldest `n` samples (the mixer's clock ahead of the pad's).
++pub(super) fn drop_oldest(n: usize) {
++    let mut ring = lock(&RING);
++    let n = n.min(ring.len());
++    ring.drain(..n);
++    stats::DROPPED.fetch_add(n as u64, Ordering::Relaxed);
++}
++
++/// `LARP_DS_LOG`: what went to the speaker.
++pub(super) mod stats {
++    use super::{AtomicU32, AtomicU64, Ordering};
++
++    pub(in super::super) static FRAMES: AtomicU64 = AtomicU64::new(0);
++    pub(in super::super) static PEAK: AtomicU32 = AtomicU32::new(0);
++    pub(in super::super) static PLAYED: AtomicU64 = AtomicU64::new(0);
++    pub(in super::super) static DROPPED: AtomicU64 = AtomicU64::new(0);
++
++    pub(super) fn input(samples: &[f32]) {
++        let peak = samples
++            .iter()
++            .filter(|s| s.is_finite())
++            .fold(0f32, |m, s| m.max(s.abs()));
++        FRAMES.fetch_add(samples.len() as u64, Ordering::Relaxed);
++        PEAK.fetch_max(peak.to_bits(), Ordering::Relaxed);
++    }
++
++    /// Since the last call: the samples taken from `Pad`, their peak, the
++    /// samples played and dropped.
++    pub(in super::super) fn take() -> (u64, f32, u64, u64) {
++        (
++            FRAMES.swap(0, Ordering::Relaxed),
++            f32::from_bits(PEAK.swap(0, Ordering::Relaxed)),
++            PLAYED.swap(0, Ordering::Relaxed),
++            DROPPED.swap(0, Ordering::Relaxed),
++        )
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn the_sites_line_up() {
++        // The pan send starts `cmp ecx, -1; je` (no group, no send).
++        assert_eq!(PAN_SEND_ENTRY[..4], [0x83, 0xf9, 0xff, 0x74]);
++        // The calls' displacements name the functions they call.
++        let target = |site: usize, bytes: &[u8]| {
++            (site + 5)
++                .wrapping_add_signed(i32::from_le_bytes(bytes[1..5].try_into().unwrap()) as isize)
++        };
++        assert_eq!(target(MAKERS_CALL, &MAKERS_CALL_BYTES), PAD_HAPTICS_MAKER);
++        assert_eq!(target(LOOKUP_CALL, &LOOKUP_CALL_BYTES), LOOKUP);
++        let je = (SELECTOR_6 + 6).wrapping_add_signed(i32::from_le_bytes(
++            SELECTOR_6_BYTES[2..].try_into().unwrap(),
++        ) as isize);
++        assert_eq!(je, SELECTOR_6_CASE);
++    }
++
++    #[test]
++    fn group_indices_as_the_title_counts_them() {
++        assert_eq!(index(0x1000 + 3 * GROUP_SIZE, 0x1000), Some(3));
++        assert_eq!(index(0x1000, 0x1000), Some(0));
++        assert_eq!(index(0x1001, 0x1000), None);
++        assert_eq!(index(0x800, 0x1000), None);
++        assert_eq!(index(0x1000, 0), None);
++    }
++
++    #[test]
++    fn the_fallback_stub_fits_a_slot_and_picks_the_selector() {
++        let code = fallback_stub();
++        assert!(code.len() <= 48);
++        assert_eq!(code[..2], [0x50, 0x9c]);
++        assert_eq!(code[code.len() - 3..], [0x9d, 0x58, 0xc3]);
++        // `je` skips exactly the `mov edi, 6`.
++        let je = code.iter().position(|&b| b == 0x74).unwrap();
++        assert_eq!(code[je + 1], 5);
++        assert_eq!(code[je + 2..je + 7], [0xbf, 0x06, 0, 0, 0]);
++    }
++
++    #[test]
++    fn report_fields() {
++        let mut e = [0u8; 47];
++        e[0] = 0x0d;
++        e[10] = 0x21;
++        set_report(&mut e, Audio::Speaker);
++        assert_eq!((e[0], e[5], e[7], e[10]), (0x0d | 0xa0, 0x64, 0x30, 0x21));
++        set_report(&mut e, Audio::Restored);
++        assert_eq!(e[7] & 0x30, 0);
++        assert_eq!(e[0] & 0x80, 0x80);
++        // Untouched: the pad's audio as SDL and the pad have it.
++        let mut e = [0u8; 47];
++        set_report(&mut e, Audio::Untouched);
++        assert!(e.iter().all(|&b| b == 0));
++    }
++
++    #[test]
++    fn the_path_is_given_back_once() {
++        // Not routed (no test routes it): untouched, unless the speaker
++        // played in the last report.
++        assert_eq!(audio(Audio::Untouched, false), Audio::Untouched);
++        assert_eq!(audio(Audio::Speaker, false), Audio::Restored);
++        assert_eq!(audio(Audio::Restored, false), Audio::Untouched);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/trigger.rs b/crates/larp-hle/src/modules/gameinput/dualsense/trigger.rs
+new file mode 100644
+index 0000000..7c4940e
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/trigger.rs
+@@ -0,0 +1,426 @@
++//! The PS5 build's trigger effects as the title builds them, and the
++//! DualSense's 11 bytes for each.
++//!
++//! The kinds and their values are the PS5 build's (its effect handler
++//! `0x1685c30` in the eboot): kind 2 resets a trigger (mode 0, off), kinds
++//! 3, 4, 5, 7, 8 and 9 are `scePadSetTriggerEffect` modes 1 to 6 (feedback,
++//! weapon, vibration, multiple-position feedback, slope feedback,
++//! multiple-position vibration) with the parameter bytes in that order;
++//! kind 6 the PS5 ignores. Target 2 is L2, target 3 R2. The PS5 objects hold
++//! the bytes from +0xc, the Xbox build's the same bytes from +0x10.
++
++/// A trigger effect, as the title describes it (the PS5 build's modes).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(super) enum Trigger {
++    Off,
++    /// Resistance from `position` (0-9) on, `strength` 1-8.
++    Feedback {
++        position: u8,
++        strength: u8,
++    },
++    /// Resistance between `start` (2-7) and `end` (start+1..=8) that gives way.
++    Weapon {
++        start: u8,
++        end: u8,
++        strength: u8,
++    },
++    /// Vibration from `position` (0-9) on.
++    Vibration {
++        position: u8,
++        amplitude: u8,
++        frequency: u8,
++    },
++    /// Resistance per zone, 0-8 each.
++    MultiFeedback([u8; 10]),
++    /// Vibration per zone, amplitude 0-8 each, at `frequency` Hz.
++    MultiVibration {
++        frequency: u8,
++        amplitudes: [u8; 10],
++    },
++    /// Resistance rising (or falling) from `start` to `end`.
++    Slope {
++        start: u8,
++        end: u8,
++        start_strength: u8,
++        end_strength: u8,
++    },
++}
++
++/// The pad's release of a trigger: no effect.
++pub(super) const OFF: [u8; 11] = [0x05, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
++
++/// The controller's 11 bytes for `effect`, as the PS5's pad library makes
++/// them from a `scePadSetTriggerEffect` mode and its parameters (the forms
++/// and checks of Nielk1's TriggerEffectGenerator, which follows that
++/// library). `None` when a parameter is out of range: the library rejects
++/// such an effect rather than clamping it, so the trigger keeps what it had.
++pub(super) fn encode(effect: Trigger) -> Option<[u8; 11]> {
++    // Zones with a level 1-8, as a zone mask and 3 bits (level - 1) each.
++    let zones = |mode: u8, levels: &[u8; 10], frequency: u8| {
++        let (mut active, mut packed) = (0u16, 0u32);
++        for (i, &level) in levels.iter().enumerate() {
++            if level > 0 {
++                active |= 1 << i;
++                packed |= u32::from((level - 1) & 7) << (3 * i);
++            }
++        }
++        let mut out = [0u8; 11];
++        out[0] = mode;
++        out[1..3].copy_from_slice(&active.to_le_bytes());
++        out[3..7].copy_from_slice(&packed.to_le_bytes());
++        out[9] = frequency;
++        out
++    };
++    let from = |position: u8, level: u8| {
++        let mut levels = [0u8; 10];
++        for z in levels.iter_mut().skip(usize::from(position)) {
++            *z = level;
++        }
++        levels
++    };
++    Some(match effect {
++        Trigger::Off => OFF,
++        Trigger::Feedback { position, strength } => {
++            if position > 9 || strength > 8 {
++                return None;
++            }
++            if strength == 0 {
++                OFF
++            } else {
++                zones(0x21, &from(position, strength), 0)
++            }
++        }
++        Trigger::Weapon {
++            start,
++            end,
++            strength,
++        } => {
++            if !(2..=7).contains(&start) || end > 8 || end <= start || strength > 8 {
++                return None;
++            }
++            if strength == 0 {
++                OFF
++            } else {
++                let mut out = [0u8; 11];
++                out[0] = 0x25;
++                out[1..3].copy_from_slice(&((1u16 << start) | (1u16 << end)).to_le_bytes());
++                out[3] = (strength - 1) & 7;
++                out
++            }
++        }
++        Trigger::Vibration {
++            position,
++            amplitude,
++            frequency,
++        } => {
++            if position > 9 || amplitude > 8 {
++                return None;
++            }
++            if amplitude == 0 || frequency == 0 {
++                OFF
++            } else {
++                zones(0x26, &from(position, amplitude), frequency)
++            }
++        }
++        Trigger::MultiFeedback(levels) => {
++            if levels.iter().any(|&l| l > 8) {
++                return None;
++            }
++            if levels.iter().all(|&l| l == 0) {
++                OFF
++            } else {
++                zones(0x21, &levels, 0)
++            }
++        }
++        Trigger::MultiVibration {
++            frequency,
++            amplitudes,
++        } => {
++            if frequency == 0 {
++                OFF
++            } else if amplitudes.iter().any(|&a| a > 8) {
++                return None;
++            } else if amplitudes.iter().all(|&a| a == 0) {
++                OFF
++            } else {
++                zones(0x26, &amplitudes, frequency)
++            }
++        }
++        Trigger::Slope {
++            start,
++            end,
++            start_strength,
++            end_strength,
++        } => {
++            if start > 8
++                || end > 9
++                || end <= start
++                || !(1..=8).contains(&start_strength)
++                || !(1..=8).contains(&end_strength)
++            {
++                return None;
++            }
++            let slope =
++                (f32::from(end_strength) - f32::from(start_strength)) / f32::from(end - start);
++            let mut levels = [0u8; 10];
++            for (x, z) in levels.iter_mut().enumerate().skip(usize::from(start)) {
++                let x = x as u8;
++                *z = if x <= end {
++                    // C#'s Math.Round: to the nearest, halves to even.
++                    f64::from(f32::from(start_strength) + slope * f32::from(x - start))
++                        .round_ties_even() as u8
++                } else {
++                    end_strength
++                };
++            }
++            zones(0x21, &levels, 0)
++        }
++    })
++}
++
++/// The trigger effect of `kind` with the values `v` (the object from +0x10),
++/// `None` for a kind that is not a trigger's.
++pub(super) fn decode(kind: i32, v: &[u8; 16]) -> Option<Trigger> {
++    Some(match kind {
++        2 => Trigger::Off,
++        3 => Trigger::Feedback {
++            position: v[0],
++            strength: v[1],
++        },
++        4 => Trigger::Weapon {
++            start: v[0],
++            end: v[1],
++            strength: v[2],
++        },
++        5 => Trigger::Vibration {
++            position: v[0],
++            amplitude: v[1],
++            frequency: v[2],
++        },
++        7 => Trigger::MultiFeedback(v[..10].try_into().unwrap()),
++        8 => Trigger::Slope {
++            start: v[0],
++            end: v[1],
++            start_strength: v[2],
++            end_strength: v[3],
++        },
++        9 => Trigger::MultiVibration {
++            frequency: v[0],
++            amplitudes: v[1..11].try_into().unwrap(),
++        },
++        _ => return None,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn trigger_encodings() {
++        assert_eq!(
++            encode(Trigger::Off),
++            Some([5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
++        );
++        // Weapon from 2 to 6 at full strength: the bytes tested on a pad.
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 2,
++                end: 6,
++                strength: 8
++            }),
++            Some([0x25, 0x44, 0x00, 0x07, 0, 0, 0, 0, 0, 0, 0])
++        );
++        // Vibration from zone 4, amplitude 8, 30 Hz: zones 4-9, 7 in each.
++        let v = encode(Trigger::Vibration {
++            position: 4,
++            amplitude: 8,
++            frequency: 30,
++        })
++        .unwrap();
++        let force: u32 = (4..10).map(|z| 7u32 << (3 * z)).sum();
++        assert_eq!(v[..3], [0x26, 0xf0, 0x03]);
++        assert_eq!(u32::from_le_bytes(v[3..7].try_into().unwrap()), force);
++        assert_eq!(v[9], 30);
++        // Feedback from zone 5 at strength 3.
++        let f = encode(Trigger::Feedback {
++            position: 5,
++            strength: 3,
++        })
++        .unwrap();
++        assert_eq!(f[0], 0x21);
++        assert_eq!(u16::from_le_bytes([f[1], f[2]]), 0b11_1110_0000);
++        assert_eq!(
++            u32::from_le_bytes(f[3..7].try_into().unwrap()),
++            (5..10).map(|z| 2u32 << (3 * z)).sum()
++        );
++        let m = encode(Trigger::MultiFeedback([0, 0, 0, 0, 0, 0, 2, 3, 2, 2])).unwrap();
++        assert_eq!(u16::from_le_bytes([m[1], m[2]]), 0b11_1100_0000);
++        assert_eq!(encode(Trigger::MultiFeedback([0; 10])).unwrap()[0], 0x05);
++        let mv = encode(Trigger::MultiVibration {
++            frequency: 40,
++            amplitudes: [0, 0, 0, 0, 0, 0, 0, 2, 8, 0],
++        })
++        .unwrap();
++        assert_eq!(mv[..3], [0x26, 0x80, 0x01]);
++        assert_eq!(
++            u32::from_le_bytes(mv[3..7].try_into().unwrap()),
++            (1 << 21) | (7 << 24)
++        );
++        assert_eq!(mv[9], 40);
++        assert_eq!(
++            encode(Trigger::MultiVibration {
++                frequency: 0,
++                amplitudes: [8; 10]
++            })
++            .unwrap()[0],
++            0x05
++        );
++    }
++
++    #[test]
++    fn out_of_range_effects_are_rejected_not_clamped() {
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 1,
++                end: 6,
++                strength: 8
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 2,
++                end: 9,
++                strength: 8
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 5,
++                end: 5,
++                strength: 8
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 2,
++                end: 6,
++                strength: 9
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Feedback {
++                position: 10,
++                strength: 3
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Feedback {
++                position: 3,
++                strength: 9
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Vibration {
++                position: 0,
++                amplitude: 9,
++                frequency: 30
++            }),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::MultiFeedback([9, 0, 0, 0, 0, 0, 0, 0, 0, 0])),
++            None
++        );
++        assert_eq!(
++            encode(Trigger::Slope {
++                start: 0,
++                end: 7,
++                start_strength: 0,
++                end_strength: 8
++            }),
++            None
++        );
++        // Zero strength (or no frequency) is off, not an error.
++        assert_eq!(
++            encode(Trigger::Weapon {
++                start: 2,
++                end: 6,
++                strength: 0
++            })
++            .unwrap()[0],
++            0x05
++        );
++        assert_eq!(
++            encode(Trigger::Vibration {
++                position: 0,
++                amplitude: 4,
++                frequency: 0
++            })
++            .unwrap()[0],
++            0x05
++        );
++    }
++
++    #[test]
++    fn slopes_round_halves_to_even() {
++        // 1 to 4 over zones 0-2: 1, 2.5, 4 -> 1, 2, 4 (half to even), then 4.
++        let s = encode(Trigger::Slope {
++            start: 0,
++            end: 2,
++            start_strength: 1,
++            end_strength: 4,
++        })
++        .unwrap();
++        let packed = u32::from_le_bytes(s[3..7].try_into().unwrap());
++        let level = |z: u32| ((packed >> (3 * z)) & 7) + 1;
++        assert_eq!(
++            (level(0), level(1), level(2), level(3), level(9)),
++            (1, 2, 4, 4, 4)
++        );
++        // 1 to 8 over zones 0-7 covers every zone.
++        let s = encode(Trigger::Slope {
++            start: 0,
++            end: 7,
++            start_strength: 1,
++            end_strength: 8,
++        })
++        .unwrap();
++        assert_eq!(u16::from_le_bytes([s[1], s[2]]), 0x3ff);
++        assert_eq!(s[3] & 7, 0);
++    }
++
++    #[test]
++    fn title_kinds_decode() {
++        let mut v = [0u8; 16];
++        v[..3].copy_from_slice(&[2, 6, 8]);
++        assert_eq!(
++            decode(4, &v),
++            Some(Trigger::Weapon {
++                start: 2,
++                end: 6,
++                strength: 8
++            })
++        );
++        let mut mv = [0u8; 16];
++        mv[0] = 30;
++        mv[8] = 4;
++        mv[9] = 8;
++        assert_eq!(
++            decode(9, &mv),
++            Some(Trigger::MultiVibration {
++                frequency: 30,
++                amplitudes: [0, 0, 0, 0, 0, 0, 0, 4, 8, 0]
++            })
++        );
++        assert_eq!(decode(2, &v), Some(Trigger::Off));
++        assert_eq!(decode(0, &v), None);
++        assert_eq!(decode(6, &v), None);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/vehicle.rs b/crates/larp-hle/src/modules/gameinput/dualsense/vehicle.rs
+new file mode 100644
+index 0000000..127a3d3
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/vehicle.rs
+@@ -0,0 +1,94 @@
++//! The car's engine haptics settings, picked as the PS5 build picks them.
++//!
++//! Both builds set the level of the engine's haptic sounds from one
++//! function (Xbox `0x14083c580`, PS5 `0x15b37e0`; same code, same
++//! constants). Its curve comes from a settings object of the audio data,
++//! looked up by the vehicle's class (1, 2, 3 or 5) through a key table:
++//! Xbox `0x14083ca10` with its table at `0x1465fc344`, PS5 `0x494df50`
++//! with its table at `0x9d75368` (also inlined there at `0x15b3858` and
++//! `0x15c4708`). The two tables hold different keys, so the Xbox build
++//! loads its own settings: with them the haptic level falls with the car's
++//! revs and speed (-13.9 dB at rest, -25.9 dB floored, down to -62 dB
++//! accelerating hard; 3.0.1 log), while on the PS5 a floored car is its
++//! strongest (the PS5 recording).
++//!
++//! This puts the PS5's keys in while a DualSense is open. Should the data
++//! hold no object under a PS5 key, that class keeps the Xbox one (logged).
++
++use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
++
++/// The Xbox lookup: `dec ecx; cmp ecx, 4; ja`.
++const LOOKUP: usize = 0x83_ca10;
++const LOOKUP_ENTRY: [u8; 7] = [0xff, 0xc9, 0x83, 0xf9, 0x04, 0x77, 0x1b];
++/// What it then calls with the key in ecx (the settings store's find).
++const FIND: usize = 0x83_ca40;
++
++/// Per class 1 to 5 (bit `class - 1` of `CLASSES`): the keys.
++const CLASSES: u32 = 0x17;
++const XBOX: [u32; 5] = [
++    0x4e02_24c1,
++    0xe585_9c7d,
++    0x27f0_c939,
++    0x4e02_24c1,
++    0xfcd1_a8e2,
++];
++const PS5: [u32; 5] = [0xb021_20b1, 0x95e6_2057, 0x9fee_c5bd, 0, 0x8097_c4c8];
++
++static FIND_FN: AtomicUsize = AtomicUsize::new(0);
++/// Per class, logged once: bit 0 the PS5's object found, bit 1 not.
++static NOTED: [AtomicU8; 5] = [const { AtomicU8::new(0) }; 5];
++
++/// Puts the lookup in place.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) -> Result<(), String> {
++    FIND_FN.store(base + FIND, Ordering::Release);
++    // SAFETY: the caller's; the entry's bytes are compared first, and
++    // [`lookup`] does all the original did.
++    unsafe { larp_loader::replace(base + LOOKUP, &LOOKUP_ENTRY, lookup as *const () as usize) }
++        .map_err(|e| e.to_string())
++}
++
++/// The vehicle class's settings object (0 for none), by the PS5's key while
++/// a DualSense is open.
++extern "system" fn lookup(class: u32) -> usize {
++    let Some(index) = class
++        .checked_sub(1)
++        .filter(|&i| i <= 4 && CLASSES & (1 << i) != 0)
++    else {
++        return 0;
++    };
++    let index = index as usize;
++    // SAFETY: the title's find, as the original calls it.
++    let find: extern "system" fn(u32) -> usize =
++        unsafe { std::mem::transmute(FIND_FN.load(Ordering::Acquire)) };
++    if super::active() {
++        let found = find(PS5[index]);
++        note(index, found != 0);
++        if found != 0 {
++            return found;
++        }
++    }
++    find(XBOX[index])
++}
++
++fn note(index: usize, found: bool) {
++    let bit = if found { 1 } else { 2 };
++    if NOTED[index].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
++        if found {
++            tracing::info!(
++                "DualSense: engine haptics: vehicle class {} uses the PS5's settings ({:#010x})",
++                index + 1,
++                PS5[index]
++            );
++        } else {
++            tracing::warn!(
++                "DualSense: engine haptics: the game data has no PS5 settings ({:#010x}) for vehicle class {}; it keeps the Xbox ones",
++                PS5[index],
++                index + 1
++            );
++        }
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/dualsense/watch.rs b/crates/larp-hle/src/modules/gameinput/dualsense/watch.rs
+new file mode 100644
+index 0000000..cb0c5be
+--- /dev/null
++++ b/crates/larp-hle/src/modules/gameinput/dualsense/watch.rs
+@@ -0,0 +1,430 @@
++//! `LARP_DS_LOG=1` only: how the title sets each haptic sound's level, to
++//! find why the Xbox build sends the pad's vehicle sounds 12-14 dB weaker
++//! at full throttle when the PS5 build does not. Read only; without
++//! `LARP_DS_LOG` none of it is placed.
++//!
++//! The title's per-sound update (`0x14147e780`) makes the level a sound
++//! sends the pad as `10^((h + combine(a, b, c)) / 20)` (its `[rbp+0x908]`,
++//! which reaches the voice's +0x538 and from there the haptic send
++//! `0x144de7140`): `combine` is `0x144dd2000`, called at `0x1414813ca` with
++//! `a`, `b`, `c` in xmm0-2, while xmm12 holds `h` (the sound's category's
++//! haptic offset; 0 for a sound of route type 7). That call is redirected
++//! through [`hook`], which also hands over the sound (r12) and the update's
++//! frame (rbp). The mixer's routing (`0x144de6a20`) and the haptic send say
++//! which levels reach the pad. Four times a second the log lists the levels
++//! sent and, for each, the updates that made it with their four terms and
++//! the haptic level its request slot asks for; once a second a copy of the
++//! strongest one's frame and sound object.
++//!
++//! The 3.0 run showed `c` carries the drop (-13.9 dB at rest, -25.9 dB at
++//! full throttle). `c` adds up, over the sound's parents, each sound's own
++//! haptic level and, where its request's apply bit is set, the level the
++//! game asks there through the setter `0x1451e3e40`. Its twelve calls are
++//! watched too: per line, which call asked which slot for what.
++
++use std::cell::Cell;
++use std::fmt::Write as _;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
++
++/// The call to `combine` in the per-sound update, and `combine`.
++const COMBINE_CALL: usize = 0x148_13ca;
++const COMBINE_CALL_BYTES: [u8; 5] = [0xe8, 0x31, 0x0c, 0x95, 0x03];
++const COMBINE: usize = 0x4dd_2000;
++static COMBINE_FN: AtomicUsize = AtomicUsize::new(0);
++
++/// The mixer's routing (the sound fifth of its ten arguments) and the
++/// haptic send (the level second).
++const ROUTE: usize = 0x4de_6a20;
++const ROUTE_ENTRY: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
++static ROUTE_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++const SEND: usize = 0x4de_7140;
++const SEND_ENTRY: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x58];
++static SEND_ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++
++/// The title's haptic volume setter (`0x1451e3e40`: the request slot, the
++/// level in dB, and whether to apply it regardless) and its twelve calls.
++const SETTER: usize = 0x51e_3e40;
++const SETTER_CALLS: [usize; 12] = [
++    0x19_092b, 0x4a_7cd6, 0x83_a61c, 0x83_b985, 0x83_bce4, 0xc0_2bbe, 0xe8_a2a4, 0xf9_0e86,
++    0x171_4823, 0x178_cf04, 0x51e_37ab, 0x51e_3830,
++];
++static SETTER_FN: AtomicUsize = AtomicUsize::new(0);
++/// The sounds' request slots: `[[POOLS] + pool * 0x8ad0 + 0x8ac0] + index *
++/// [SLOT_SIZE]`, the request in use `[CURRENT] * 0xa0 + 0x340` into the
++/// slot; in it the haptic level (f16) at +0x78 and its "apply" bit at +0x98.
++const POOLS: usize = 0xab7_3aa0;
++const SLOT_SIZE: usize = 0xab7_3a8c;
++const CURRENT: usize = 0x9e2_fecc;
++
++/// The update's frame from rbp+0x900 (its terms and their parts, to
++/// +0xac0) and the sound's object (its category at +0x226).
++const FRAME_FROM: usize = 0x900;
++const FRAME_BYTES: usize = 0x1c0;
++const SOUND_BYTES: usize = 0x240;
++
++thread_local! {
++    /// The sound the routing is handling on this thread.
++    static ROUTING: Cell<usize> = const { Cell::new(0) };
++}
++
++static TICKS: AtomicU32 = AtomicU32::new(0);
++
++/// A sound's terms as its update made them last.
++#[derive(Clone, Copy)]
++struct Terms {
++    sound: usize,
++    /// `[a, b, c, h, combine(a, b, c)]`, dB.
++    terms: [f32; 5],
++    /// `10^((h + combine) / 20)`: the level the update gives it.
++    level: f32,
++    /// Its request slot, the haptic level asked there (dB) and the apply bit.
++    slot: usize,
++    asked: f32,
++    apply: bool,
++    frame: [u8; FRAME_BYTES],
++    object: [u8; SOUND_BYTES],
++}
++
++const EMPTY: Terms = Terms {
++    sound: 0,
++    terms: [0.0; 5],
++    level: 0.0,
++    slot: 0,
++    asked: 0.0,
++    apply: false,
++    frame: [0; FRAME_BYTES],
++    object: [0; SOUND_BYTES],
++};
++
++/// The updates' sounds (those with a level), the newest replacing the
++/// oldest.
++static UPDATED: Mutex<([Terms; UPDATES], usize)> = Mutex::new(([EMPTY; UPDATES], 0));
++const UPDATES: usize = 96;
++
++/// What the haptic send got since the last line: (routing's sound, level),
++/// each sound's largest.
++static SENT: Mutex<Vec<(usize, f32)>> = Mutex::new(Vec::new());
++
++/// What the setter was asked since the last line: (slot, call, lowest dB,
++/// highest dB, calls).
++static SET: Mutex<Vec<(usize, usize, f32, f32, u32)>> = Mutex::new(Vec::new());
++static BASE: AtomicUsize = AtomicUsize::new(0);
++
++/// Places the watchers; one that does not go in is logged and the
++/// others stay.
++///
++/// # Safety
++/// The image of `super::super::DUALSENSE_BUILD` is mapped at `base` and no title
++/// code runs yet.
++pub(super) unsafe fn install(base: usize) {
++    BASE.store(base, Ordering::Release);
++    COMBINE_FN.store(base + COMBINE, Ordering::Release);
++    SETTER_FN.store(base + SETTER, Ordering::Release);
++    let setters: [usize; 12] = [
++        setter::<0> as *const () as usize,
++        setter::<1> as *const () as usize,
++        setter::<2> as *const () as usize,
++        setter::<3> as *const () as usize,
++        setter::<4> as *const () as usize,
++        setter::<5> as *const () as usize,
++        setter::<6> as *const () as usize,
++        setter::<7> as *const () as usize,
++        setter::<8> as *const () as usize,
++        setter::<9> as *const () as usize,
++        setter::<10> as *const () as usize,
++        setter::<11> as *const () as usize,
++    ];
++    for (&rva, hook) in SETTER_CALLS.iter().zip(setters) {
++        // SAFETY: the caller's; the call's bytes are compared first.
++        let result = unsafe {
++            let call = std::ptr::read_unaligned((base + rva) as *const [u8; 5]);
++            if call[0] == 0xe8
++                && (base + rva + 5).wrapping_add_signed(i32::from_le_bytes([
++                    call[1], call[2], call[3], call[4],
++                ]) as isize)
++                    == base + SETTER
++            {
++                larp_loader::call_site(base + rva, &call, hook).map_err(|e| e.to_string())
++            } else {
++                Err("not the expected call".to_string())
++            }
++        };
++        if let Err(e) = result {
++            tracing::warn!(
++                "DualSense: watch: the setter call at title+{rva:#x} is not watched: {e}"
++            );
++        }
++    }
++    // SAFETY: the caller's; the call's bytes are compared first.
++    if let Err(e) = unsafe {
++        larp_loader::call_site(
++            base + COMBINE_CALL,
++            &COMBINE_CALL_BYTES,
++            hook as *const () as usize,
++        )
++    } {
++        tracing::warn!("DualSense: watch: the level terms are not watched: {e}");
++    }
++    let watchers: [(&str, usize, &[u8], usize, &AtomicUsize); 2] = [
++        (
++            "routing",
++            ROUTE,
++            &ROUTE_ENTRY,
++            route as *const () as usize,
++            &ROUTE_ORIGINAL,
++        ),
++        (
++            "send",
++            SEND,
++            &SEND_ENTRY,
++            send as *const () as usize,
++            &SEND_ORIGINAL,
++        ),
++    ];
++    for (name, rva, entry, hook, original) in watchers {
++        // SAFETY: the caller's; whole instructions (pushes and a sub),
++        // compared first.
++        if let Err(e) = unsafe { larp_loader::detour(base + rva, entry, &[], hook, original) } {
++            tracing::warn!("DualSense: watch: the {name} watcher is not in: {e}");
++        }
++    }
++}
++
++/// At the call to `combine`: `a`, `b`, `c` stay in xmm0-2; `h` (xmm12)
++/// goes to xmm3, the sound (r12) and the frame (rbp) to the stack, for
++/// [`terms`], whose result is `combine`'s.
++#[unsafe(naked)]
++extern "system" fn hook() {
++    core::arch::naked_asm!(
++        "sub rsp, 0x38",
++        "movaps xmm3, xmm12",
++        "mov [rsp + 0x20], r12",
++        "mov [rsp + 0x28], rbp",
++        "call {terms}",
++        "add rsp, 0x38",
++        "ret",
++        terms = sym terms,
++    )
++}
++
++/// In place of the setter at call `I`: noted, then the setter.
++extern "system" fn setter<const I: usize>(slot: usize, db: f32, apply: u8) {
++    if let Ok(mut set) = SET.try_lock() {
++        if let Some(e) = set.iter_mut().find(|e| e.0 == slot && e.1 == I) {
++            e.2 = e.2.min(db);
++            e.3 = e.3.max(db);
++            e.4 += 1;
++        } else if set.len() < 64 {
++            set.push((slot, I, db, db, 1));
++        }
++    }
++    // SAFETY: the title's setter, with the arguments it was called with.
++    let original: extern "system" fn(usize, f32, u8) =
++        unsafe { std::mem::transmute(SETTER_FN.load(Ordering::Acquire)) };
++    original(slot, db, apply);
++}
++
++/// The request slot of `sound` and what it asks for the haptics: (slot,
++/// level in dB, apply bit).
++///
++/// # Safety
++/// `sound` is a live sound of the title's.
++unsafe fn request(sound: usize) -> (usize, f32, bool) {
++    let base = BASE.load(Ordering::Relaxed);
++    // SAFETY: the title's globals and the sound, read as the per-sound
++    // update reads them.
++    unsafe {
++        let pools = std::ptr::read_volatile((base + POOLS) as *const usize);
++        if pools == 0 {
++            return (0, 0.0, false);
++        }
++        let pool = usize::from(std::ptr::read_volatile((sound + 0x7e) as *const u8));
++        let slots = std::ptr::read_volatile((pools + pool * 0x8ad0 + 0x8ac0) as *const usize);
++        let index = usize::from(std::ptr::read_volatile((sound + 0xd6) as *const u16));
++        let size = std::ptr::read_volatile((base + SLOT_SIZE) as *const u32) as usize;
++        if slots == 0 || index == 0xffff {
++            return (0, 0.0, false);
++        }
++        let slot = slots + index * size;
++        let current = std::ptr::read_volatile((base + CURRENT) as *const u32) as usize;
++        let request = slot + current * 0xa0 + 0x340;
++        let half = std::ptr::read_volatile((request + 0x78) as *const u16);
++        let apply = std::ptr::read_volatile((request + 0x98) as *const u8) & 1 != 0;
++        (slot, f16(half), apply)
++    }
++}
++
++/// An IEEE half as f32.
++fn f16(h: u16) -> f32 {
++    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
++    let exponent = i32::from((h >> 10) & 0x1f);
++    let fraction = f32::from(h & 0x3ff);
++    sign * match exponent {
++        0 => fraction * 2f32.powi(-24),
++        31 => f32::INFINITY,
++        e => (1.0 + fraction / 1024.0) * 2f32.powi(e - 15),
++    }
++}
++
++extern "system" fn terms(a: f32, b: f32, c: f32, h: f32, sound: usize, frame: usize) -> f32 {
++    let combine: extern "system" fn(f32, f32, f32) -> f32 =
++        // SAFETY: the title's `combine`, with the arguments it was called with.
++        unsafe { std::mem::transmute(COMBINE_FN.load(Ordering::Acquire)) };
++    let combined = combine(a, b, c);
++    let level = 10f32.powf((h + combined) / 20.0);
++    if sound != 0
++        && level > 1e-3
++        && level.is_finite()
++        && let Ok(mut updated) = UPDATED.try_lock()
++    {
++        let (table, next) = &mut *updated;
++        let slot = table
++            .iter()
++            .position(|t| t.sound == sound)
++            .unwrap_or_else(|| {
++                let slot = *next;
++                *next = (slot + 1) % UPDATES;
++                slot
++            });
++        let t = &mut table[slot];
++        t.sound = sound;
++        t.terms = [a, b, c, h, combined];
++        t.level = level;
++        // SAFETY: the sound being updated.
++        (t.slot, t.asked, t.apply) = unsafe { request(sound) };
++        // SAFETY: the update's own frame and the sound it is updating, both
++        // live during the call.
++        unsafe {
++            std::ptr::copy_nonoverlapping(
++                (frame + FRAME_FROM) as *const u8,
++                t.frame.as_mut_ptr(),
++                FRAME_BYTES,
++            );
++            std::ptr::copy_nonoverlapping(sound as *const u8, t.object.as_mut_ptr(), SOUND_BYTES);
++        }
++    }
++    combined
++}
++
++#[allow(clippy::too_many_arguments)]
++extern "system" fn route(
++    a: usize,
++    voice: usize,
++    c: usize,
++    d: usize,
++    sound: usize,
++    f: usize,
++    g: usize,
++    h: usize,
++    i: usize,
++    j: usize,
++) -> usize {
++    type Route = extern "system" fn(
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++        usize,
++    ) -> usize;
++    // SAFETY: the routing as it was; every argument passed on.
++    let original: Route = unsafe { std::mem::transmute(ROUTE_ORIGINAL.load(Ordering::Acquire)) };
++    ROUTING.set(sound);
++    let result = original(a, voice, c, d, sound, f, g, h, i, j);
++    ROUTING.set(0);
++    result
++}
++
++extern "system" fn send(engine: usize, level: f32, matrix: usize, list: usize) -> usize {
++    if level > 0.0
++        && level.is_finite()
++        && let Ok(mut sent) = SENT.try_lock()
++    {
++        let sound = ROUTING.get();
++        if let Some((_, most)) = sent.iter_mut().find(|(s, _)| *s == sound) {
++            *most = most.max(level);
++        } else if sent.len() < 32 {
++            sent.push((sound, level));
++        }
++    }
++    // SAFETY: the send as it was, same arguments.
++    let original: extern "system" fn(usize, f32, usize, usize) -> usize =
++        unsafe { std::mem::transmute(SEND_ORIGINAL.load(Ordering::Acquire)) };
++    original(engine, level, matrix, list)
++}
++
++fn hex(bytes: &[u8]) -> String {
++    bytes
++        .iter()
++        .fold(String::with_capacity(bytes.len() * 2), |mut out, b| {
++            let _ = write!(out, "{b:02x}");
++            out
++        })
++}
++
++/// With each trace line: per level the haptic send got (strongest first,
++/// up to eight), the sound updates that made that level (the same sound, or
++/// the same value) with their terms `a b c h combine` (dB) and category;
++/// once a second the strongest one's frame and object.
++pub(super) fn trace() {
++    let mut sent = std::mem::take(&mut *super::super::lock(&SENT));
++    if sent.is_empty() {
++        return;
++    }
++    sent.sort_by(|a, b| b.1.total_cmp(&a.1));
++    sent.truncate(8);
++    let updated = super::super::lock(&UPDATED).0;
++    let mut list = String::new();
++    let mut strongest = None;
++    for &(sound, level) in &sent {
++        let _ = write!(list, "{sound:#x}={level:.4}");
++        let made = updated.iter().filter(|t| {
++            t.sound != 0 && (t.sound == sound || (t.level - level).abs() <= 1e-4 * level.max(1e-3))
++        });
++        for t in made {
++            let category = i16::from_le_bytes([t.object[0x226], t.object[0x227]]);
++            let [a, b, c, h, k] = t.terms;
++            let _ = write!(
++                list,
++                "[{:#x} cat{category} {a:.2} {b:.2} {c:.2} {h:.2} {k:.2} ={:.4} slot {:#x} asked {:.2}{}]",
++                t.sound,
++                t.level,
++                t.slot,
++                t.asked,
++                if t.apply { "" } else { " (off)" }
++            );
++            strongest.get_or_insert(*t);
++        }
++        list.push(' ');
++    }
++    let (throttle, _) = super::notch::state();
++    tracing::info!(r2 = format_args!("{throttle:.2}"), sends = %list.trim_end(), "DualSense levels");
++    let set = std::mem::take(&mut *super::super::lock(&SET));
++    if !set.is_empty() {
++        let mut calls = String::new();
++        for (slot, call, low, high, n) in set {
++            let _ = write!(
++                calls,
++                "{slot:#x}@{:#x}:{low:.2}..{high:.2}x{n} ",
++                SETTER_CALLS[call]
++            );
++        }
++        tracing::info!(r2 = format_args!("{throttle:.2}"), calls = %calls.trim_end(), "DualSense haptic requests");
++    }
++    if TICKS.fetch_add(1, Ordering::Relaxed) % 4 == 3
++        && let Some(t) = strongest
++    {
++        tracing::info!(
++            r2 = format_args!("{throttle:.2}"),
++            sound = format_args!("{:#x}", t.sound),
++            frame = %hex(&t.frame),
++            object = %hex(&t.object),
++            "DualSense level parts"
++        );
++    }
++}
+diff --git a/crates/larp-hle/src/modules/gameinput/menumouse.rs b/crates/larp-hle/src/modules/gameinput/menumouse.rs
+index 6912fed..3f66b58 100644
+--- a/crates/larp-hle/src/modules/gameinput/menumouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/menumouse.rs
+@@ -87,6 +87,39 @@ pub fn set_map_cursor_active(on: bool) {
+     MAP_CURSOR_ACTIVE.store(on, Ordering::Relaxed);
+ }
+ 
++/// A world-map pan from the DualSense touchpad (normalized screen
++/// coordinates, right and down), as a drag the map reader takes.
++pub(crate) fn push_touch_drag(dx: f32, dy: f32) {
++    if dx == 0.0 && dy == 0.0 {
++        return;
++    }
++    set_map_cursor_active(true);
++    let mut drag = lock(&DRAG);
++    let (prev, cur) = drag
++        .as_ref()
++        .map_or(([0.0, 0.0], [0.0, 0.0]), |d| (d.prev_norm, d.cur_norm));
++    let cur_norm = [
++        (cur[0] + dx).clamp(0.0, 1.0),
++        (cur[1] + dy).clamp(0.0, 1.0),
++    ];
++    *drag = Some(DragStep {
++        prev_norm: prev,
++        cur_norm,
++        dx_px: (dx * 1920.0).round() as i32,
++        dy_px: (dy * 1080.0).round() as i32,
++    });
++}
++
++/// A world-map zoom step from the DualSense touchpad's two fingers
++/// (`WM_MOUSEWHEEL` units), when the map reads the wheel.
++pub(crate) fn push_zoom_wheel(delta: i32) {
++    if delta == 0 || !crate::mouselook::map_zoom_hooked() {
++        return;
++    }
++    set_map_cursor_active(true);
++    ZOOM_WHEEL.fetch_add(delta, Ordering::Relaxed);
++}
++
+ /// The wheel's delta on the map since it was last taken (positive: in).
+ pub fn take_zoom_wheel() -> i32 {
+     ZOOM_WHEEL.swap(0, Ordering::AcqRel)
+diff --git a/crates/larp-hle/src/modules/gameinput/sdl.rs b/crates/larp-hle/src/modules/gameinput/sdl.rs
+index caf3af4..39b0df2 100644
+--- a/crates/larp-hle/src/modules/gameinput/sdl.rs
++++ b/crates/larp-hle/src/modules/gameinput/sdl.rs
+@@ -22,7 +22,7 @@
+ //! its joystick code makes message-only windows, which no enumeration of
+ //! windows lists.
+ 
+-use std::ffi::{CStr, c_char, c_int, c_void};
++use std::ffi::{CStr, CString, c_char, c_int, c_void};
+ use std::os::windows::ffi::OsStrExt;
+ use std::path::PathBuf;
+ use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+@@ -36,7 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
+ 
+ use super::{
+     A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, Motors, PADS, Packets, PadState,
+-    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
++    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, dualsense, host, lock,
++    touchpad,
+ };
+ 
+ /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
+@@ -54,6 +55,63 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
+ /// A trigger at least this far down (of 32767) counts as down in the edge
+ /// lines: half way, as XInput's 128 of 255.
+ const TRIGGER_DOWN: i16 = 16384;
++/// `SDL_JOYSTICK_CONNECTION_WIRELESS`: a pad over Bluetooth.
++const SDL_JOYSTICK_CONNECTION_WIRELESS: c_int = 2;
++
++/// `SDL_GAMEPAD_BUTTON_TOUCHPAD`: a DualSense's touchpad click.
++const TOUCHPAD_CLICK: c_int = 20;
++
++/// `SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN`, `_MOTION`, `_UP`: a finger put on the
++/// touchpad, moved on it, lifted off it.
++const TOUCHPAD_DOWN: u32 = 0x656;
++const TOUCHPAD_MOTION: u32 = 0x657;
++const TOUCHPAD_UP: u32 = 0x658;
++
++/// `SDL_Event`: 56 bytes up to SDL 3.4, 128 after; the room is the larger
++/// one, and SDL writes its own layout into it.
++#[repr(C, align(8))]
++struct Event([u8; 128]);
++
++impl Event {
++    /// The union's first field, `type`.
++    fn kind(&self) -> u32 {
++        u32::from_ne_bytes(self.0[..4].try_into().unwrap_or_default())
++    }
++
++    /// `SDL_GamepadTouchpadEvent`'s `which`: the pad's instance id.
++    fn which(&self) -> u32 {
++        u32::from_ne_bytes(self.0[16..20].try_into().unwrap_or_default())
++    }
++
++    /// Its `finger`, 0 or 1 on a DualSense's one touchpad.
++    fn finger(&self) -> usize {
++        usize::try_from(u32::from_ne_bytes(self.0[24..28].try_into().unwrap_or_default()))
++            .unwrap_or(0)
++            .min(1)
++    }
++
++    /// Its `x` and `y`, normalized: right and down.
++    fn position(&self) -> (f32, f32) {
++        (
++            f32::from_ne_bytes(self.0[28..32].try_into().unwrap_or_default()),
++            f32::from_ne_bytes(self.0[32..36].try_into().unwrap_or_default()),
++        )
++    }
++}
++
++/// The fingers SDL last gave on a slot's touchpad, normalized.
++#[derive(Clone, Copy, Default)]
++struct TouchState {
++    points: [Option<(f32, f32)>; 2],
++}
++
++/// A pad's touchpad as SDL last gave it, and a count of its changes.
++#[derive(Clone, Copy, Default)]
++struct Touch {
++    frame: touchpad::TouchFrame,
++    clicked: bool,
++    seq: u32,
++}
+ 
+ const SDL_INIT_GAMEPAD: u32 = 0x2000;
+ 
+@@ -121,10 +179,14 @@ fn prefer_hid(mode: super::playstation::Mode, sdl_requested: bool) -> bool {
+ }
+ 
+ fn ps_pads_to_hid() -> bool {
+-    prefer_hid(
+-        super::playstation::mode(),
+-        std::env::var("LARP_DS_SDL").is_ok_and(|v| v.trim() == "1"),
+-    )
++    // Parity: SDL owns the pad and `dualsense` writes its triggers, light
++    // bar, motors and haptics through SDL; the native HID reader would open
++    // it a second time and take those effects away. Opt back in with
++    // LARP_DS_HID=1.
++    if std::env::var("LARP_DS_HID").is_ok_and(|v| v.trim() == "1") {
++        return prefer_hid(super::playstation::Mode::Native, false);
++    }
++    false
+ }
+ 
+ type Gamepad = *mut c_void;
+@@ -170,6 +232,14 @@ api! {
+     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
+     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
++    poll_event: c"SDL_PollEvent" => unsafe extern "C" fn(*mut Event) -> bool,
++    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
++    get_gamepad_path: c"SDL_GetGamepadPath" => unsafe extern "C" fn(Gamepad) -> *const c_char,
++    get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
++    send_gamepad_effect: c"SDL_SendGamepadEffect" => unsafe extern "C" fn(Gamepad, *const c_void, c_int) -> bool,
++    hid_open_path: c"SDL_hid_open_path" => unsafe extern "C" fn(*const c_char) -> *mut c_void,
++    hid_write: c"SDL_hid_write" => unsafe extern "C" fn(*mut c_void, *const u8, usize) -> c_int,
++    hid_close: c"SDL_hid_close" => unsafe extern "C" fn(*mut c_void) -> c_int,
+ }
+ 
+ impl Api {
+@@ -268,12 +338,16 @@ struct Shared {
+     /// The motor speeds the title asked for last per slot (low, high) that
+     /// the thread has not sent yet.
+     rumble: Mutex<[Option<Motors>; PADS]>,
++    /// Per slot, the touchpad as SDL last gave it.
++    touch: Mutex<[Option<Touch>; PADS]>,
+ }
+ 
+ /// The source: SDL's pads, the keyboard as with XInput.
+ pub(super) struct Sdl {
+     shared: Arc<Shared>,
+     packets: Packets,
++    /// Per slot, the touch change last taken.
++    touch_seq: [u32; PADS],
+ }
+ 
+ impl Source for Sdl {
+@@ -290,6 +364,17 @@ impl Source for Sdl {
+         lock(&self.shared.pads)[slot].is_some_and(|p| p.is_playstation)
+     }
+ 
++    /// The pad's touchpad since the last call: the fingers' points, and
++    /// whether its click is down.
++    fn touchpad(&mut self, slot: usize) -> Option<(touchpad::TouchFrame, bool)> {
++        let touch = (*lock(&self.shared.touch))[slot]?;
++        if touch.seq == self.touch_seq[slot] {
++            return None;
++        }
++        self.touch_seq[slot] = touch.seq;
++        Some((touch.frame, touch.clicked))
++    }
++
+     fn keys(&mut self) -> Vec<KeyState> {
+         host::keys()
+     }
+@@ -307,6 +392,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
+     let shared = Arc::new(Shared {
+         pads: Mutex::new([None; PADS]),
+         rumble: Mutex::new([None; PADS]),
++        touch: Mutex::new([None; PADS]),
+     });
+     // Unbuffered: a thread that starts after the wait gave up finds no one
+     // to tell, and stops SDL.
+@@ -322,6 +408,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
+             Ok(Box::new(Sdl {
+                 shared,
+                 packets: Packets::default(),
++                touch_seq: [0; PADS],
+             }))
+         }
+         Ok(Err(why)) => Err(why),
+@@ -355,9 +442,9 @@ fn sdl() -> Result<(Api, String), String> {
+             (api.quit)();
+             return Err(format!("SDL's gamepads did not start: {why}"));
+         }
+-        // Nothing reads SDL's events here: the state is read from the pads.
++        // The pads' state is polled; touchpad points come only as events.
+         (api.set_joystick_events_enabled)(false);
+-        (api.set_gamepad_events_enabled)(false);
++        (api.set_gamepad_events_enabled)(true);
+     }
+     // SAFETY: as above.
+     let version = unsafe { (api.get_version)() };
+@@ -379,6 +466,16 @@ struct Pad {
+     raw: Raw,
+     /// The speeds being held, and when they were last sent.
+     rumble: Option<(Motors, Instant)>,
++    /// A DualSense's reports, which carry its motors, triggers and light bar (`dualsense`).
++    dualsense: Option<DualSense>,
++}
++
++/// A DualSense's motor levels as the title asked last, its reports, and its
++/// HID path.
++struct DualSense {
++    motors: (u16, u16),
++    output: dualsense::Output,
++    path: Option<CString>,
+ }
+ 
+ /// A pad's state as SDL gives it: our button bits, the axes.
+@@ -386,6 +483,8 @@ struct Pad {
+ struct Raw {
+     buttons: u32,
+     axes: [i16; AXES],
++    /// A DualSense's touchpad click (`SDL_GAMEPAD_BUTTON_TOUCHPAD`).
++    click: bool,
+ }
+ 
+ fn buttons_from(mut pressed: impl FnMut(c_int) -> bool) -> u32 {
+@@ -402,6 +501,7 @@ impl Raw {
+             Raw {
+                 buttons: buttons_from(|button| (api.get_gamepad_button)(gamepad, button)),
+                 axes: std::array::from_fn(|axis| (api.get_gamepad_axis)(gamepad, axis as c_int)),
++                click: (api.get_gamepad_button)(gamepad, TOUCHPAD_CLICK),
+             }
+         }
+     }
+@@ -451,6 +551,10 @@ struct Thread<'a> {
+     refused: Vec<u32>,
+     /// SDL refused a rumble (said once).
+     rumble_refused: bool,
++    /// SDL refused a DualSense report (said once).
++    effect_refused: bool,
++    /// Per slot, the fingers last given on its touchpad.
++    touch: [TouchState; PADS],
+ }
+ 
+ /// The thread that owns SDL: starts it, tells `ready` how it went, then
+@@ -470,6 +574,8 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+         changes: [0; PADS],
+         refused: Vec::new(),
+         rumble_refused: false,
++        effect_refused: false,
++        touch: [TouchState::default(); PADS],
+     };
+     // The first poll sees the pads there are.
+     thread.tick();
+@@ -486,6 +592,7 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
+ impl Thread<'_> {
+     fn tick(&mut self) {
+         pump();
++        self.touchpad_events();
+         // SAFETY: SDL's call, on its thread.
+         unsafe { (self.api.update_gamepads)() };
+         self.plug();
+@@ -493,6 +600,75 @@ impl Thread<'_> {
+         self.rumble();
+     }
+ 
++    /// Takes SDL's touchpad events: each finger's point on its pad's
++    /// touchpad, into the slot the pad is in, and hands the frame on.
++    fn touchpad_events(&mut self) {
++        loop {
++            // SAFETY: room for a message, and SDL's call on its own thread;
++            // an event taken is read and dropped.
++            let mut event = Event([0; 128]);
++            if !unsafe { (self.api.poll_event)(&mut event) } {
++                return;
++            }
++            let kind = event.kind();
++            if !matches!(kind, TOUCHPAD_DOWN | TOUCHPAD_MOTION | TOUCHPAD_UP) {
++                continue;
++            }
++            let which = event.which();
++            let Some(slot) = self
++                .pads
++                .iter()
++                .position(|pad| pad.as_ref().is_some_and(|pad| pad.id == which))
++            else {
++                continue;
++            };
++            let finger = event.finger();
++            match kind {
++                TOUCHPAD_UP => self.touch[slot].points[finger] = None,
++                _ => self.touch[slot].points[finger] = Some(event.position()),
++            }
++            self.publish_touch(slot);
++        }
++    }
++
++    /// The slot's fingers as a frame, for the hub to read.
++    fn publish_touch(&mut self, slot: usize) {
++        let clicked = self.pads[slot].as_ref().is_some_and(|pad| pad.raw.click);
++        let frame = touchpad::frame_from_sdl(self.touch[slot].points);
++        let mut touch = lock(&self.shared.touch);
++        let seq = touch[slot].map_or(1, |touch| touch.seq.wrapping_add(1));
++        touch[slot] = Some(Touch { frame, clicked, seq });
++    }
++
++    /// A DualSense's reports, for a pad SDL just opened that is one.
++    fn dualsense(&self, gamepad: Gamepad) -> Option<DualSense> {
++        // SAFETY: an open gamepad.
++        if !dualsense::reports()
++            || unsafe { (self.api.get_real_gamepad_type)(gamepad) } != dualsense::SDL_PS5
++        {
++            return None;
++        }
++        // SAFETY: as above; SDL's string or null, copied at once.
++        let path = unsafe {
++            let path = (self.api.get_gamepad_path)(gamepad);
++            (!path.is_null()).then(|| CStr::from_ptr(path).to_owned())
++        };
++        // SAFETY: as above.
++        let bluetooth = unsafe { (self.api.get_gamepad_connection_state)(gamepad) }
++            == SDL_JOYSTICK_CONNECTION_WIRELESS;
++        let hid = dualsense::Hid {
++            open: self.api.hid_open_path,
++            write: self.api.hid_write,
++            close: self.api.hid_close,
++        };
++        dualsense::opened(hid, path.clone(), bluetooth);
++        Some(DualSense {
++            motors: (0, 0),
++            output: dualsense::Output::default(),
++            path,
++        })
++    }
++
+     /// Closes the pads that went, opens those that came.
+     fn plug(&mut self) {
+         let Some(listed) = self.api.gamepads() else {
+@@ -507,9 +683,14 @@ impl Thread<'_> {
+                 continue;
+             }
+             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
++            if let Some(ds) = &pad.dualsense {
++                dualsense::closed(ds.path.as_ref());
++            }
+             // SAFETY: an open gamepad, closed once.
+             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+             self.pads[slot] = None;
++            self.touch[slot] = TouchState::default();
++            lock(&self.shared.touch)[slot] = None;
+             lock(&self.shared.pads)[slot] = None;
+         }
+         self.refused.retain(|id| listed.contains(id));
+@@ -535,6 +716,7 @@ impl Thread<'_> {
+             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+             let is_playstation = is_playstation_name(&name);
+             tracing::info!(slot, is_playstation, "host pads: connected: {name}");
++            let dualsense = self.dualsense(gamepad);
+             let raw = Raw::read(&self.api, gamepad);
+             self.pads[slot] = Some(Pad {
+                 id,
+@@ -542,8 +724,10 @@ impl Thread<'_> {
+                 name,
+                 raw,
+                 rumble: None,
++                dualsense,
+             });
+             self.changes[slot] = self.changes[slot].wrapping_add(1);
++            self.publish_touch(slot);
+             lock(&self.shared.pads)[slot] = Some(Snapshot {
+                 id,
+                 state: raw.state(),
+@@ -592,6 +776,35 @@ impl Thread<'_> {
+             let Some(pad) = pad else {
+                 continue;
+             };
++            if let Some(ds) = &mut pad.dualsense {
++                if let Some(request) = asked[slot] {
++                    ds.motors = request.speeds();
++                }
++                let Some(report) = ds.output.next(ds.motors) else {
++                    continue;
++                };
++                // SAFETY: an open gamepad and our report.
++                if unsafe {
++                    (self.api.send_gamepad_effect)(
++                        pad.gamepad,
++                        report.as_ptr().cast(),
++                        report.len() as c_int,
++                    )
++                } {
++                    ds.output.delivered();
++                } else {
++                    ds.output.refused();
++                    if !self.effect_refused {
++                        self.effect_refused = true;
++                        tracing::warn!(
++                            slot,
++                            "DualSense: SDL refused a report: {}",
++                            self.api.error()
++                        );
++                    }
++                }
++                continue;
++            }
+             let held = pad
+                 .rumble
+                 .filter(|(request, sent)| {
+@@ -627,6 +840,9 @@ impl Thread<'_> {
+     /// Closes the pads and stops SDL.
+     fn stop(&mut self) {
+         for pad in self.pads.iter_mut().filter_map(Option::take) {
++            if let Some(ds) = &pad.dualsense {
++                dualsense::closed(ds.path.as_ref());
++            }
+             // SAFETY: an open gamepad, closed once.
+             unsafe { (self.api.close_gamepad)(pad.gamepad) };
+         }
+diff --git a/crates/larp-hle/src/modules/gameinput/touchpad.rs b/crates/larp-hle/src/modules/gameinput/touchpad.rs
+index 423b952..23a5555 100644
+--- a/crates/larp-hle/src/modules/gameinput/touchpad.rs
++++ b/crates/larp-hle/src/modules/gameinput/touchpad.rs
+@@ -173,6 +173,29 @@ fn decode_pair(raw: &[u8], width: u16, height: u16) -> TouchFrame {
+ 
+ /// Decodes capacitive touchpad frames from a Sony HID input report.
+ /// Returns an empty batch for short Bluetooth reports or truncated buffers.
++pub(super) fn frame_from_sdl(points: [Option<(f32, f32)>; 2]) -> TouchFrame {
++    const WIDTH: u16 = 1920;
++    const HEIGHT: u16 = 1080;
++    let point = |point: Option<(f32, f32)>, id: u8| {
++        point.map(|(x, y)| TouchPoint {
++            id,
++            x: (x.clamp(0.0, 1.0) * f32::from(WIDTH - 1)).round() as u16,
++            y: (y.clamp(0.0, 1.0) * f32::from(HEIGHT - 1)).round() as u16,
++        })
++    };
++    TouchFrame {
++        width: WIDTH,
++        height: HEIGHT,
++        points: [point(points[0], 0), point(points[1], 1)],
++    }
++}
++
++pub(super) fn packets_of(frame: TouchFrame) -> TouchPackets {
++    let mut packets = TouchPackets::default();
++    packets.push(frame);
++    packets
++}
++
+ pub(super) fn parse_report(pad: Sony, report: &[u8], bluetooth: bool) -> TouchPackets {
+     let mut out = TouchPackets::default();
+     let Some(&report_id) = report.first() else {
+diff --git a/crates/larp-loader/src/detour.rs b/crates/larp-loader/src/detour.rs
+index e145930..11683e4 100644
+--- a/crates/larp-loader/src/detour.rs
++++ b/crates/larp-loader/src/detour.rs
+@@ -279,6 +279,31 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
+     unsafe { patch(target, old, &new) }
+ }
+ 
++/// Makes the conditional jump at `target` (the six bytes `old`: `0F 8x` and
++/// a 32-bit displacement) jump to `hook` instead of where it named. On an
++/// error the code is as it was.
++///
++/// # Safety
++/// `target` is a `Jcc rel32` in mapped code whose bytes are `old`; `hook`
++/// may be jumped to and lives as long as the process; no thread is
++/// executing those bytes (they go in before the title runs).
++pub unsafe fn jump_site(target: usize, old: &[u8; 6], hook: usize) -> Result<(), DetourError> {
++    if old[0] != 0x0F || old[1] & 0xF0 != 0x80 {
++        return Err(DetourError::OtherCode(target));
++    }
++    // SAFETY: mapped code, by contract.
++    if unsafe { std::slice::from_raw_parts(target as *const u8, 6) } != old {
++        return Err(DetourError::OtherCode(target));
++    }
++    // The displacement counts from the end of the six bytes, as `reach`'s
++    // from the end of five bytes at `target + 1`.
++    let to = reach(target + 1, hook)?;
++    let mut new = *old;
++    new[2..].copy_from_slice(&to.to_le_bytes());
++    // SAFETY: as this function's contract.
++    unsafe { patch(target, old, &new) }
++}
++
+ /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
+ /// near `target` reaches, for a table of the title's moved out of its
+ /// image ([`patch`] then aims the instructions that address it). Never
+diff --git a/crates/larp-loader/src/lib.rs b/crates/larp-loader/src/lib.rs
+index 0260d75..76622f7 100644
+--- a/crates/larp-loader/src/lib.rs
++++ b/crates/larp-loader/src/lib.rs
+@@ -45,7 +45,7 @@ pub use crash::{
+     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+ };
+ pub use after::call_after;
+-pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
++pub use detour::{DetourError, call_site, call_stub, detour, jump_site, near_data, patch, replace};
+ pub use prepare::{PrepareError, PreparedImage, prepare};
+ pub use relocate::{MoveError, Moved, function_ends, move_data};
+ pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
