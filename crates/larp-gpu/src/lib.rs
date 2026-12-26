@@ -27,6 +27,7 @@ mod askwhy;
 mod texheap;
 mod barriers;
 mod byteviews;
+mod card_pool;
 mod cullfirst;
 pub mod nvprofile;
 mod pix;
@@ -128,6 +129,9 @@ pub mod rootsize;
 mod renderopt;
 mod rt;
 mod sampler;
+pub use sampler::{
+    ask_manual_mip_bias, ask_texture_sharpness, parse_texture_sharpness, upscaler_bias_is_whole,
+};
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;

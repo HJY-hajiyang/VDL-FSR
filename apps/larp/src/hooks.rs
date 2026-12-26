@@ -2057,6 +2057,37 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Installs always-on Q3 RT guards, SR_RESET/SR_DESTROY hooks, and the live
+/// RT Ultra denoiser preset (`LARP_RT_ULTRA`). Only for the retail build the
+/// RVAs were verified against.
+pub fn rt_ultra(blake3_hex: &str, base: usize) {
+    const RETAIL: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if !blake3_hex.eq_ignore_ascii_case(RETAIL) {
+        tracing::warn!("RT Ultra: skipped (not the retail build)");
+        return;
+    }
+    if std::env::var("LARP_RT_ULTRA_GUARDS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    {
+        tracing::info!("RT Ultra: guards and hooks off (LARP_RT_ULTRA_GUARDS=0)");
+        return;
+    }
+    let _reset_hooked = larp_hle::rtultra::install(base);
+    if larp_hle::settings::live() {
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("larp-rt-ultra".to_owned())
+        .spawn(|| loop {
+            larp_hle::rtultra::frame();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        });
+    if let Err(error) = started {
+        tracing::warn!("RT Ultra: fallback thread did not start: {error}");
+    }
+}
+
 /// Detours the title's settings apply and its settings manager's update
 /// in the image at `base`, if it is a build we have them for: the layer's
 /// settings (the settings file and the menu, `larp_hle::settings`,

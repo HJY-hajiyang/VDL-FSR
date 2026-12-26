@@ -55,6 +55,7 @@ export interface LaunchOptions {
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
+  rtUltra: string
   gpuCrashDiagnostics: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean

@@ -80,8 +80,14 @@ fn should_format_pass_key(logged: bool, probe_active: bool) -> bool {
     !logged || probe_active
 }
 
+/// Whether the G-buffer is captured: for DLSS Ray Reconstruction, for the
+/// reflection denoiser's guides, or while a binding probe runs.
+pub(crate) fn capture_active() -> bool {
+    super::ready() || crate::rayregen::asked()
+}
+
 pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
+    capture_active() || probe_frames().is_some()
 }
 
 fn probe_frames() -> Option<u64> {
@@ -213,7 +219,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let map = if super::ready() && depth_resource != 0 {
+    let map = if capture_active() && depth_resource != 0 {
         super::map().and_then(Result::ok).filter(|map| {
             slots.len() == map.pass.len() && slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
                 if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }

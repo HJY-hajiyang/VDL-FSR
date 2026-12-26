@@ -916,6 +916,11 @@ pub(crate) struct Kept {
     /// It views a texture (`super::host::is_texture_view`), found at its
     /// making: a bind asks it of every entry it takes.
     is_texture: bool,
+    /// Of a shader or unordered view of a resource: whether that resource is
+    /// a buffer, found at its making while the title's resource object is
+    /// alive. [`Kept::drop`] writes the slot's null view from this, never
+    /// reading a resource the title may have released since.
+    is_buffer: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -929,7 +934,7 @@ impl Drop for Kept {
         if self.staged.resource.is_some()
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            super::host::null_for_made(&self.view, self.is_buffer, cpu(heap, self.staged.slot));
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -1295,6 +1300,25 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
             None
         }
         _ => None,
+    }
+}
+
+/// `LARP_STAND_PREFETCH`: the same indexed entry as [`quick`], without making
+/// a page or following an entry's revocable view pointer. Frame sets have no
+/// entry. (Ported from vdk 0.9.2 `descriptor/stage.rs`.)
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_entry(r: &Record) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    if let Some(entry) = entry {
+        // SAFETY: made() bounds-checks both indices and acquires a published,
+        // permanently owned page. The hint addresses the 64-byte Entry itself.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
     }
 }
 
@@ -1992,10 +2016,15 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         why: crate::nullviews::last(),
     };
     let is_texture = super::host::is_texture_view(&view);
+    let is_buffer = match &view {
+        View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::buffer_bytes(*r as This).is_some(),
+        _ => false,
+    };
     Ok(Arc::new(Kept {
         staged,
         view,
         is_texture,
+        is_buffer,
         key,
         range,
         stamp,
@@ -2961,6 +2990,7 @@ mod tests {
             resolved: None,
             texture: None,
             is_texture: false,
+            is_buffer: false,
             used: AtomicU64::new(0),
         })
     }

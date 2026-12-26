@@ -172,6 +172,39 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 static FIRST_PERSON_FOV: AtomicU8 = AtomicU8::new(0);
 
 /// Horizontal first-person FOV at 16:9, or None to leave the game in control.
+/// Whether reflections are asked for at full detail at every quality level
+/// (`full_reflections`, `LARP_FULL_REFLECTIONS`).
+pub fn full_reflections() -> bool {
+    FULL_REFLECTIONS.load(Ordering::Relaxed)
+}
+
+static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
+
+// The menu writes only the choice. The weather thread owns all game memory changes.
+static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
+static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
+
+/// Interpret LARP_RAIN_FIX the same way at hook installation and in F10.
+pub fn rain_fix_default(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
+    })
+}
+
+/// None follows the launcher, so its environment value never locks F10.
+pub fn rain_fix() -> Option<bool> {
+    match RAIN_FIX.load(Ordering::Relaxed) {
+        1 => Some(false),
+        2 => Some(true),
+        _ => None,
+    }
+}
+
+/// Called once during startup, after the weather update hook is ready.
+pub fn set_rain_hook_available() {
+    RAIN_HOOK.store(true, Ordering::Relaxed);
+}
+
 pub fn first_person_fov() -> Option<f32> {
     let degrees = FIRST_PERSON_FOV.load(Ordering::Relaxed);
     (degrees != 0).then_some(f32::from(degrees))
@@ -291,6 +324,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         // One of the title's sizes, by its text (`2560x1440`).
         Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // How much of the title's upscaler LOD bias its material textures get.
+        Target::TextureSharpness => larp_gpu::parse_texture_sharpness(&text).map(f64::from),
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -299,7 +334,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::RayReconstruction | Target::FullReflections | Target::ScreenEffect(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -313,7 +348,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             }
             _ => None,
         },
-        Target::FirstPersonFov => None,
+        Target::FirstPersonFov | Target::RainFix => None,
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::PanelScale | Target::MenuScale => parse_panel_scale_env(&text),
@@ -357,8 +392,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
+        Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::TextureSharpness => larp_gpu::ask_texture_sharpness(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => FIRST_PERSON_FOV.store(value.unwrap_or(0.0) as u8, Ordering::Relaxed),
         // Read once, at the first translation; the aim vignette by `apps/larp` through
@@ -495,6 +533,9 @@ pub fn load(path: PathBuf) {
         ours(o.def.target, o.written());
         if o.def.key == "frame_rate" {
             larp_gpu::frame::set_fps_cap(o.written().map(|v| v.round() as u32));
+        }
+        if o.def.key == "manual_mip_bias" {
+            larp_gpu::ask_manual_mip_bias(o.written());
         }
     }
     install(path, file, opts);
@@ -648,6 +689,12 @@ pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
         .is_none_or(|v| v >= 0.5)
 }
 
+/// Whether the title's settings update condition is hooked, so per-frame
+/// work (`crate::rtultra::frame`) runs there instead of a fallback thread.
+pub fn live() -> bool {
+    state().as_ref().is_some_and(|s| s.live)
+}
+
 /// The title's settings manager is hooked: its apply always, its update's
 /// condition if `live` (else every change waits for the next start).
 pub fn hooked(manager: &'static SettingsManager, live: bool) {
@@ -799,9 +846,12 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::FullReflections
+            | Target::RainFix
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -838,9 +888,12 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Upscaler
             | Target::Sharpening
             | Target::RayReconstruction
+            | Target::FullReflections
+            | Target::RainFix
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::TextureSharpness
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -1175,6 +1228,7 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    crate::rtultra::frame();
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {

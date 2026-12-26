@@ -57,6 +57,9 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_empty_bytes(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_oldest_empty_ms(heaps: *mut c_void) -> u64;
+    fn larp_d3d12ma_keep_empty(heaps: *mut c_void, max_bytes: u64, idle_ms: u64) -> u64;
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -259,6 +262,60 @@ pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
     (heap != 0).then_some(heap)
 }
 
+/// The bytes of the pools' empty heaps together, 0 before the first texture.
+/// A count the pools keep as heaps empty and fill, not a pass over the heaps.
+pub(crate) fn empty_bytes() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else { return 0 };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_empty_bytes(allocator.raw) }
+}
+
+/// Empty pool heaps kept while the card has room: two blocks.
+pub(crate) fn spare_least() -> u64 {
+    block().saturating_mul(2)
+}
+
+/// The ceiling on empty pool heaps together: half the room under the
+/// target, clamped between two blocks and 1 GiB (`crate::cardmem`'s word).
+pub(crate) fn spare_bytes(figures: Option<crate::cardmem::Figures>, empty: u64) -> u64 {
+    const SPARE_MOST: u64 = 1 << 30;
+    let least = spare_least();
+    let room = figures.map_or(0, |f| f.target().saturating_sub(f.used.saturating_sub(empty)));
+    (room / 2).clamp(least, SPARE_MOST)
+}
+
+/// Gives the pools' empty heaps back to the driver until they hold `most`
+/// bytes or fewer together, the heap empty the longest first, whichever pool
+/// holds it.
+pub(crate) fn keep_empty(most: u64) {
+    release_empty(most);
+}
+
+/// Gives the pools' empty heaps back down to `most` bytes regardless of how
+/// long they have been empty (the trimmer's word), answering the bytes freed.
+pub(crate) fn drain_spare(most: u64) -> u64 {
+    release_empty(most)
+}
+
+fn release_empty(most: u64) -> u64 {
+    static TRIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else {
+        return 0;
+    };
+    let _trim = TRIM.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_keep_empty(allocator.raw, most, u64::MAX) }
+}
+
+/// How long, in ms, the heap that has been empty the longest has been empty,
+/// whichever pool holds it; 0 with none.
+#[allow(dead_code)]
+pub(crate) fn oldest_empty_ms() -> u64 {
+    let Some(allocator) = ALLOCATOR.get().and_then(|a| a.as_ref()) else { return 0 };
+    // SAFETY: the allocator is live for the run.
+    unsafe { larp_d3d12ma_oldest_empty_ms(allocator.raw) }
+}
+
 /// The heaps of the pools for textures that are no targets that hold at
 /// most `most_milli` thousandths of their size, those that hold least first
 /// (at most `cap`), and the free bytes of the other heaps of those pools.
@@ -459,6 +516,10 @@ mod tests {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
 
+    /// `fail_growths` is global to the shim, so the tests that place textures
+    /// through it run one at a time.
+    static SHIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's
     /// piece back, and nothing is thrown across to Rust (which would end the
@@ -473,6 +534,7 @@ mod tests {
         use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
         // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
         // allocator made here, with pointers to live locals.
+        let _serial = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
                 eprintln!("no WARP adapter: skipped");
@@ -529,6 +591,61 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+        }
+    }
+
+    /// An emptied pool heap is kept until `keep_empty` releases it, and
+    /// `empty_bytes` counts it without a pass over the heaps.
+    #[test]
+    fn empty_pool_heaps_stay_until_keep_empty_returns_them() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
+        // allocator made here, with pointers to live locals.
+        let _serial = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0u64, 0u32, 0u64);
+            larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved).ok().expect("placed");
+            let texture = ID3D12Resource::from_raw(texture);
+            let pooled = || {
+                let (mut count, mut pooled) = (0u64, 0u64);
+                larp_d3d12ma_blocks(heaps, &mut count, &mut pooled);
+                (count, pooled)
+            };
+            assert_eq!(larp_d3d12ma_empty_bytes(heaps), 0, "a block holding a piece is not empty");
+            drop(texture);
+            let (count, block) = pooled();
+            assert_eq!(count, 1);
+            assert_eq!(larp_d3d12ma_empty_bytes(heaps), block, "the emptied heap is kept");
+            assert_eq!(larp_d3d12ma_keep_empty(heaps, u64::MAX, u64::MAX), 0, "under the ceiling");
+            assert_eq!(pooled().0, 1);
+            assert_eq!(larp_d3d12ma_keep_empty(heaps, 0, u64::MAX), block, "released past the ceiling");
+            assert_eq!(pooled().0, 0);
+            assert_eq!(larp_d3d12ma_empty_bytes(heaps), 0);
         }
     }
 

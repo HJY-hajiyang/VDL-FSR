@@ -17,6 +17,7 @@ pub mod native;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod wide_tiles;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
@@ -54,6 +55,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/guarded.rs"),
+        include_str!("emit/bitcode/opt/values.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
@@ -90,6 +92,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("resource.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
+        include_str!("wide_tiles.rs"),
     ]
 }
 
@@ -100,7 +103,9 @@ pub fn sources() -> &'static [&'static str] {
 /// `shader_cache` takes them from the settings and keys only the programs they change
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
+    "LARP_ABI_WIDE_LOADS",
     "LARP_AMD_PLAIN_BRANCH",
+    "LARP_BINDLESS_WIDE",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",
@@ -108,21 +113,26 @@ pub const SWITCHES: &[&str] = &[
     "LARP_EXEC_CLEANUP",
     "LARP_EXEC_EDGES",
     "LARP_F16_NATIVE",
+    "LARP_FORWARD_RAW_LANES",
     "LARP_GFX_REG_OPT",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",
+    "LARP_HELPER_AT_ENTRY",
     "LARP_INPUT_CASTS",
     "LARP_INTERP_HIGH_HALF",
     "LARP_JOIN_EDGES",
     "LARP_LIGHTING_GATES",
     "LARP_LOCAL_INPUTS",
+    "LARP_LOOP_EXIT",
     "LARP_LOOP_LIGHTING_GATES",
     "LARP_LOOP_REPORT",
+    "LARP_MATERIAL_READS",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_MESH_EXACT",
     "LARP_NEXTGEN_CODEGEN",
     "LARP_NO_LIVE_QUADS",
     "LARP_PIXEL_WAVE_SKIP",
+    "LARP_PLACE_VALUES",
     "LARP_PLAIN_INTS",
     "LARP_REMATERIALIZE",
     "LARP_ROAD_GRADIENTS",
@@ -130,6 +140,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
     "LARP_TEST_NO_SITES",
+    "LARP_UNIFORM_FIRST_LANE",
     "LARP_WAVE_FAST_SKIP",
     "LARP_WAVE_UNIFORM_OPT",
 ];

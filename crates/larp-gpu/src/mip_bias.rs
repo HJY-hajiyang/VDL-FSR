@@ -77,6 +77,13 @@ fn mode() -> Mode {
     *MODE.get_or_init(|| std::env::var(SWITCH).map_or(Mode::Off, |v| parse(&v)))
 }
 
+/// Whether the player asked for a bias by hand (a non-zero offset in
+/// `LARP_MIP_BIAS`): a replacement that assumes the title's upscaler bias
+/// whole is right only without one (`crate::sampler::upscaler_bias_is_whole`).
+pub(crate) fn by_hand() -> bool {
+    matches!(mode(), Mode::Offset(v) if v != 0.0)
+}
+
 /// Updates the render-to-display width ratio used by `LARP_MIP_BIAS=auto`
 /// and `auto-soft`. Pass `Some(render_width / display_width)` while an
 /// upscaler is active, or `None` when off.

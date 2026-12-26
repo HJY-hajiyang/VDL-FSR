@@ -224,6 +224,8 @@ function renderQuickGraphicsInner(): string {
     ${row(t('Frame generation'), '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled))}
     ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
+    ${row(t('Full-detail reflections'), t("Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time."),
+      renderSegmentedHtml('setting', 'full_reflections', settingValue('full_reflections'), segmentedTitleControls.full_reflections))}
     ${state.nrSupported ? row(nrLabelHtml(), t(NR_HINT), nrToggleHtml(),
       state.nrDepsReady ? '' : `<small class="quick-warn">${esc(nrDepsWarning())}</small>`, true) : ''}
   </div>`

@@ -329,7 +329,10 @@ const SHARD_SCRATCH_CAP: usize = 1 << 20;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes).
 const MAX_SPAN_BYTES: u64 = 256 << 10;
-/// Maximum total gap bytes bridged across one flush batch.
+/// Maximum total gap bytes bridged across one flush batch. (A budget small
+/// enough to run out mid-sweep splits every later write into a block of its
+/// own: S8a2's 128 KiB raised the block count by an order of magnitude and
+/// slowed `heapfeed::send` instead; keep the wide budget.)
 const MAX_BRIDGED_GAP_BYTES: u64 = 1024 << 10;
 
 fn coalesce_gap() -> u64 {
@@ -454,7 +457,9 @@ fn coalesce_spans_into<W: SmallEntry>(
     if writes.is_empty() {
         return;
     }
-    writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    if !writes.is_sorted_by_key(|w| (w.at(), w.order_key())) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
     let mut bridged_gap_total: u64 = 0;
     let large_gap_budget = (max_total_gap * 3) / 4;
     for (idx, &w) in writes.iter().enumerate() {
@@ -1182,6 +1187,9 @@ struct SubmitCoalescer {
     block_buf: Vec<u8>,
     skip_ranges: Vec<(usize, usize)>,
     conflict_seqs: Vec<u64>,
+    /// Scratch: the furthest end among the sorted small writes up to each
+    /// index, for the overlap test of [`partition_overlapping_small_writes`].
+    prefix_max: Vec<u64>,
     cards_own_gen: u64,
     cards_own: Option<Arc<Vec<(usize, usize)>>>,
 }
@@ -1195,6 +1203,7 @@ static SUBMIT_COALESCE: Mutex<SubmitCoalescer> = Mutex::new(SubmitCoalescer {
     block_buf: Vec::new(),
     skip_ranges: Vec::new(),
     conflict_seqs: Vec::new(),
+    prefix_max: Vec::new(),
     cards_own_gen: 0,
     cards_own: None,
 });
@@ -1260,11 +1269,27 @@ fn partition_overlapping_small_writes(
     small_max: u64,
     overlap_out: &mut Vec<ShardedSmallWrite>,
     conflict_seqs: &mut Vec<u64>,
+    prefix_max: &mut Vec<u64>,
 ) {
     overlap_out.clear();
     conflict_seqs.clear();
     if queued.is_empty() || writes.is_empty() {
         return;
+    }
+    // Sort once here, in the order `coalesce_spans_into` wants, so the
+    // overlap test is a binary search against the furthest end so far
+    // (the writes are sorted by start: `[lo, hi)` meets one of them iff the
+    // writes starting before `hi` reach past `lo`) and the coalescing pass
+    // finds its input already sorted.
+    if !writes.is_sorted_by_key(|w| (w.at(), w.order_key())) {
+        writes.sort_unstable_by_key(|w| (w.at(), w.order_key()));
+    }
+    prefix_max.clear();
+    prefix_max.reserve(writes.len());
+    let mut max_end = 0u64;
+    for w in writes.iter() {
+        max_end = max_end.max(w.at() + u64::from(w.len()));
+        prefix_max.push(max_end);
     }
     // First pass: check exact byte overlap (pad = 0) against large writes.
     let mut conflict_spans: Vec<(u64, u64)> = Vec::new();
@@ -1274,7 +1299,8 @@ fn partition_overlapping_small_writes(
         if lo >= small_max || hi <= small_min {
             continue;
         }
-        if writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo) {
+        let before = writes.partition_point(|w| w.at() < hi);
+        if before > 0 && prefix_max[before - 1] > lo {
             conflict_seqs.push(q.seq);
             conflict_spans.push((lo, hi));
         }
@@ -1324,7 +1350,15 @@ fn flush_sharded_batch(
     if writes.is_empty() {
         return;
     }
-    coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    crate::submitzones::timed(crate::submitzones::T_FEED_BLOCKS, || {
+        coalesce_spans_into(writes, heap_start, cards_own, max_gap, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, blocks);
+    });
+    crate::submitzones::note_feed(
+        writes.len(),
+        writes.iter().map(|w| u64::from(w.len)).sum(),
+        blocks.len(),
+        blocks.iter().map(|b| b.end - b.start).sum(),
+    );
     for block in blocks.iter() {
         let block_len = (block.end - block.start) as usize;
         let piece = loop {
@@ -1343,62 +1377,64 @@ fn flush_sharded_batch(
             }
         };
         let Piece { buffer, offset, data, arena } = piece;
-        let group = &mut writes[block.first..block.first + block.count];
-        let block_seq = group.iter().map(|w| w.seq).max().unwrap_or(0);
-        if !block.has_overlap {
-            let mut cursor = block.start;
-            for w in group.iter() {
-                if w.at > cursor {
-                    let gap_len = (w.at - cursor) as usize;
-                    let dst_off = (cursor - block.start) as usize;
+        crate::submitzones::timed(crate::submitzones::T_FEED_ASSEMBLE, || {
+            let group = &mut writes[block.first..block.first + block.count];
+            let block_seq = group.iter().map(|w| w.seq).max().unwrap_or(0);
+            if !block.has_overlap {
+                let mut cursor = block.start;
+                for w in group.iter() {
+                    if w.at > cursor {
+                        let gap_len = (w.at - cursor) as usize;
+                        let dst_off = (cursor - block.start) as usize;
+                        // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                        // written sequentially left-to-right.
+                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                    }
+                    let dst_off = (w.at - block.start) as usize;
+                    let len = usize::from(w.len);
+                    let src = &scratches[usize::from(w.shard)];
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                     // written sequentially left-to-right.
-                    take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                    }
+                    cursor = w.at + u64::from(w.len);
                 }
-                let dst_off = (w.at - block.start) as usize;
-                let len = usize::from(w.len);
-                let src = &scratches[usize::from(w.shard)];
+            } else {
+                assemble_block_with(
+                    block.start,
+                    block.end,
+                    group,
+                    block_buf,
+                    |w| {
+                        let src = &scratches[usize::from(w.shard)];
+                        let off = w.scratch_off as usize;
+                        &src[off..off + usize::from(w.len)]
+                    },
+                    |gap_at, dst| {
+                        take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    },
+                );
                 // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially left-to-right.
+                // written sequentially in one burst.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                    std::ptr::copy_nonoverlapping(block_buf.as_ptr(), data, block_len);
                 }
-                cursor = w.at + u64::from(w.len);
             }
-        } else {
-            assemble_block_with(
-                block.start,
-                block.end,
-                group,
-                block_buf,
-                |w| {
-                    let src = &scratches[usize::from(w.shard)];
-                    let off = w.scratch_off as usize;
-                    &src[off..off + usize::from(w.len)]
-                },
-                |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                },
-            );
-            // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-            // written sequentially in one burst.
-            unsafe {
-                std::ptr::copy_nonoverlapping(block_buf.as_ptr(), data, block_len);
-            }
-        }
-        staging.taken(arena, number);
-        let len_u64 = block_len as u64;
-        let room = if arena.is_some() { len_u64.next_multiple_of(16) } else { len_u64 };
-        queued.push(Queued {
-            seq: block_seq,
-            buffer,
-            offset,
-            arena,
-            data: data as usize,
-            at: block.start,
-            len: len_u64,
-            pieces: 1,
-            room,
+            staging.taken(arena, number);
+            let len_u64 = block_len as u64;
+            let room = if arena.is_some() { len_u64.next_multiple_of(16) } else { len_u64 };
+            queued.push(Queued {
+                seq: block_seq,
+                buffer,
+                offset,
+                arena,
+                data: data as usize,
+                at: block.start,
+                len: len_u64,
+                pieces: 1,
+                room,
+            });
         });
     }
     blocks.clear();
@@ -3187,7 +3223,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     }
     let mut queued = SPARE.take();
     let mut made = None;
-    let (mut guard, held) = loop {
+    let (mut guard, held) = crate::submitzones::timed(crate::submitzones::T_FEED_FLUSH, || loop {
         let mut guard = feed();
         let held = std::time::Instant::now();
         let Err(want) = guard.flush_pending(&mut made) else {
@@ -3205,12 +3241,13 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
                 break (guard, std::time::Instant::now());
             }
         }
-    };
+    });
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-    let (generation, small_min, small_max) = take_all(number, &mut queued, &mut sc);
+    let (generation, small_min, small_max) =
+        crate::submitzones::timed(crate::submitzones::T_FEED_TAKE, || take_all(number, &mut queued, &mut sc));
     direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
     let heap_info = (!queued.is_empty() || !sc.writes.is_empty()).then(|| {
         let heap = guard.heap.as_ref().expect("queued copies have a fed heap");
@@ -3221,11 +3258,12 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     let Some((heap_start, buffer)) = heap_info else {
         drop(sc);
         drop(made);
-        writers_done(generation);
+        crate::submitzones::timed(crate::submitzones::T_FEED_WRITERS, || writers_done(generation));
         SPARE.set(queued);
         return;
     };
     if !sc.writes.is_empty() {
+        crate::submitzones::timed(crate::submitzones::T_FEED_COALESCE, || {
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();
@@ -3240,12 +3278,26 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             block_buf,
             skip_ranges,
             conflict_seqs,
+            prefix_max,
             cards_own,
             ..
         } = &mut *sc;
         let cards_own_slice: &[(usize, usize)] = cards_own.as_deref().map_or(&[], Vec::as_slice);
         let max_gap = if cards_own_slice.is_empty() { 0 } else { coalesce_gap() };
-        partition_overlapping_small_writes(&queued, writes, small_min, small_max, overlap_writes, conflict_seqs);
+        crate::submitzones::timed(crate::submitzones::T_FEED_PARTITION, || {
+            partition_overlapping_small_writes(
+                &queued,
+                writes,
+                small_min,
+                small_max,
+                overlap_writes,
+                conflict_seqs,
+                prefix_max,
+            );
+            if !writes.is_empty() && max_gap != 0 && !(queued.is_empty() && overlap_writes.is_empty()) {
+                build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
+            }
+        });
         if !writes.is_empty() {
             // Merge `cards_own`, all large `queued` spans, and any `overlap_writes`
             // spans into non-bridgeable barriers so every clean small write gets
@@ -3254,7 +3306,6 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             let barriers: &[(usize, usize)] = if max_gap == 0 || (queued.is_empty() && overlap_writes.is_empty()) {
                 cards_own_slice
             } else {
-                build_skip_ranges(cards_own_slice, heap_start, &queued, overlap_writes, skip_ranges);
                 skip_ranges.as_slice()
             };
             flush_sharded_batch(
@@ -3328,10 +3379,11 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
             block_buf.shrink_to(65536);
         }
         conflict_seqs.clear();
+        });
     }
     drop(sc);
     drop(made);
-    writers_done(generation);
+    crate::submitzones::timed(crate::submitzones::T_FEED_WRITERS, || writers_done(generation));
     if queued.is_empty() {
         SPARE.set(queued);
         return;

@@ -744,6 +744,13 @@ impl Hosted {
         self.heap.load(Relaxed)
     }
 
+    /// True if any registry entry or queued upload still references this
+    /// hosted mip texture (never safe to trim while true).
+    pub(crate) fn is_busy(&self) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        self.queued.load(Acquire) != 0 || self.entries.load(Acquire) != 0
+    }
+
     /// Its first drain's copy is behind every list: what is in it now is
     /// on the card for any copy out of it.
     /// (LarpCity PR #5691: heap compaction.)

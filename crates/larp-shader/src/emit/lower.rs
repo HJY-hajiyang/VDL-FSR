@@ -37,6 +37,13 @@ use super::meshexact::MeshExact;
 
 type Why = &'static str;
 
+fn water_ray_accepted(s: &mut Shader, c: usize, id: V) -> V {
+    let mask = s.m.i32(super::by_hash::WATER_REJECT_BIT);
+    let rejected = s.m.bin(c, Bin::And, id, mask);
+    let zero = s.m.i32(0);
+    s.m.cmp(c, pred::EQ, rejected, zero)
+}
+
 fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
     let product = m.bin(block, Bin::Mul, a, b);
     if fast {
@@ -1188,6 +1195,11 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Counted loops whose latch is guarded at its branch (`LARP_LOOP_EXIT`):
+    /// the latch branch block by its plan, and the latch block by the count
+    /// its guarded branch already computed.
+    latch_guards: HashMap<usize, FoldedLatch>,
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1223,6 +1235,8 @@ struct Lower<'a> {
     /// those taken as true there.
     quad_live: HashMap<Value, V>,
     quad_live_on: HashSet<Value>,
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
     /// [`quad_blocks`], made at the first kill.
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
@@ -1359,6 +1373,107 @@ struct Span {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// `LARP_LOOP_EXIT=1` (off by default, as in vdk 0.9.2): a counted loop whose
+/// latch is guarded at its branch (the iteration limit tested before the
+/// latch's work) instead of at its back edge.
+pub(super) fn loop_exit_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_LOOP_EXIT").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+/// `LARP_UNIFORM_FIRST_LANE=1` (off by default, as in vdk 0.9.2): where every
+/// lane of a console wave holds the same value, `v_readfirstlane_b32` keeps
+/// that fact visible to the host compiler instead of returning the lane's own.
+pub(super) fn uniform_first_lane_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_UNIFORM_FIRST_LANE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "true" | "yes")
+        )
+    })
+}
+
+/// A counted loop's latch branch guarded before the latch's work
+/// (`LARP_LOOP_EXIT`; ported from vdk 0.9.2 `emit/lower.rs`).
+#[derive(Clone, Copy, Debug)]
+struct FoldedLatch {
+    latch: usize,
+    header: usize,
+    has_body: bool,
+}
+
+/// Walk backwards from *every* reachable back edge, stopping at the
+/// header. Reaching entry without crossing the header proves a bypass:
+/// its counter does not dominate the entire loop. Never fold that loop.
+fn natural_loop_nodes(p: &Program, rpo: &[usize], header: usize) -> Option<HashSet<usize>> {
+    let mut nodes = HashSet::from([header]);
+    let mut work = vec![header];
+    while let Some(b) = work.pop() {
+        for &q in &p.blocks[b].preds {
+            if rpo[q] == usize::MAX || (b == header && rpo[q] < rpo[header]) {
+                continue;
+            }
+            if nodes.insert(q) {
+                if q == 0 {
+                    return None;
+                }
+                work.push(q);
+            }
+        }
+    }
+    Some(nodes)
+}
+
+/// Plans the latch guards of counted loops: a loop's latch block whose sole
+/// incoming edge is a forward branch outside the loop, one arm of which is
+/// the latch and the other leaves the loop. A limit exit through the other
+/// arm continues with partial state, so this remains opt-in.
+fn plan_latches(
+    p: &Program,
+    exits: &[LaneExit],
+    rpo: &[usize],
+    counted: impl Fn(usize) -> bool,
+) -> HashMap<usize, FoldedLatch> {
+    let mut loops = HashMap::new();
+    let mut guards = HashMap::new();
+    for (latch, block) in p.blocks.iter().enumerate() {
+        let LaneExit::Jump(header) = exits[latch] else { continue };
+        if rpo[latch] == usize::MAX || rpo[header] >= rpo[latch] || !counted(header) {
+            continue;
+        }
+        let mut preds = block.preds.iter().copied().filter(|&q| rpo[q] != usize::MAX);
+        let (Some(pred), None) = (preds.next(), preds.next()) else { continue };
+        // The sole incoming edge must be forward, excluding even uncounted headers.
+        if rpo[header] > rpo[pred] || rpo[pred] >= rpo[latch] || guards.contains_key(&pred) {
+            continue;
+        }
+        let LaneExit::Branch { taken, not_taken, .. } = exits[pred] else { continue };
+        let other = match (taken == latch, not_taken == latch) {
+            (true, false) => not_taken,
+            (false, true) => taken,
+            _ => continue,
+        };
+        if rpo[other] == usize::MAX || rpo[other] <= rpo[pred] {
+            continue;
+        }
+        let Some(nodes) = loops.entry(header).or_insert_with(|| natural_loop_nodes(p, rpo, header)) else {
+            continue;
+        };
+        if !nodes.contains(&pred) || nodes.contains(&other) {
+            continue;
+        }
+        let has_body = block.insts.iter().any(|i| i.name() != "s_branch");
+        guards.insert(pred, FoldedLatch { latch, header, has_body });
+    }
+    guards
+}
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -2829,6 +2944,20 @@ pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an RDNA 3 card (RX 7000,
+/// [`super::rdna3_device`]): the programs listed for AMD's Windows driver reuse an
+/// early helper-lane check there (`LARP_HELPER_AT_ENTRY`).
+pub fn set_host_rdna3(on: bool) {
+    HOST_RDNA3.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_rdna3`] said the host GPU is an RDNA 3 card.
+pub fn host_is_rdna3() -> bool {
+    HOST_RDNA3.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator whether the host GPU is an RX 9000 card (RDNA 4,
@@ -3111,6 +3240,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3123,6 +3254,18 @@ pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     let was = KILLS_GO_ON.replace(true);
     let r = f();
     KILLS_GO_ON.set(was);
+    r
+}
+
+/// Runs `f` with a program that every lane goes on past its kills ([`with_kills_going_on`])
+/// asking `isHelperLane` once, at its entry, instead of in each waterfall loop
+/// ([`Lower::helper_reads_own`]) (`LARP_HELPER_AT_ENTRY`). Query after any entry quad
+/// discard. Later discards are at export or return, so no further lane entering the
+/// loop changes helper status (#1832).
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    let was = HELPER_AT_ENTRY.replace(true);
+    let r = f();
+    HELPER_AT_ENTRY.set(was);
     r
 }
 
@@ -3885,12 +4028,15 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_guards: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
             quad_live: HashMap::new(),
             quad_live_on: HashSet::new(),
+            helper_at_entry: None,
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
@@ -4560,6 +4706,9 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        if loop_exit_enabled() && !self.counters.is_empty() {
+            self.latch_guards = plan_latches(p, &self.x.st.exits, &self.rpo, |h| self.counters.contains_key(&h));
         }
         if !self.left.is_empty() {
             // the innermost region around each block is that of the branch lowered last
@@ -7825,7 +7974,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper = if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            match self.helper_at_entry {
+                Some(h) => h,
+                None => {
+                    let e = self.s.entry;
+                    let h = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    self.helper_at_entry = Some(h);
+                    h
+                }
+            }
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         self.s.m.select(c, helper, own, first)
     }
 
@@ -12227,6 +12388,10 @@ impl<'a> Lower<'a> {
                     // Every lane of the console wave holds the same there (`alike`), inside
                     // EXEC or not: the first lane's value is this lane's own. No other lane
                     // is asked, so it does not matter which lanes the host runs together.
+                    if uniform_first_lane_enabled() {
+                        let (first, _) = self.first_lane(a, None);
+                        return int(self, first);
+                    }
                     return int(self, a);
                 }
                 let (mine, any) = self.first_lane(a, guard);
@@ -14216,7 +14381,19 @@ impl<'a> Lower<'a> {
         if uav && op != 66 {
             return Err("sampling a UAV");
         }
-        let int_load = !sample && !*d16 && self.image_load_read_as_int(inst);
+        // The water resolve checks the same ID descriptor at every guided
+        // tap. Some register merges defeat the integer-use proof and would
+        // otherwise declare that one UINT view as both float and integer.
+        let int_load = !sample
+            && !*d16
+            && (self.image_load_read_as_int(inst)
+                || (kind == 2
+                    && !uav
+                    && *dmask == 1
+                    && super::by_hash::water_ray_load(
+                        super::by_hash::current_hash(),
+                        self.table_place(src),
+                    )));
         let load_props = if int_load {
             (kind | if uav { 0x1000 } else { 0 }, 0x405)
         } else {
@@ -14227,6 +14404,7 @@ impl<'a> Lower<'a> {
         let iu = self.s.m.undef(self.s.t.i32);
         // A gather at a named level, done as four texel reads (below).
         let mut gathered: Option<[V; 4]> = None;
+        let mut valid_ray = None;
         // The results to take the channels from: one, or one per sampler a branch chooses
         // between, with the number of the chosen one (`chosen_samplers`).
         let mut chosen = None;
@@ -14667,6 +14845,11 @@ impl<'a> Lower<'a> {
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 vec![self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args)]
             } else {
+                if kind == 2 && !uav && !*d16
+                    && super::by_hash::water_fallback_load(super::by_hash::current_hash(), inst.machine.offset)
+                {
+                    valid_ray = self.water_ray_valid(src, &mut args);
+                }
                 vec![self.s.op(
                     c,
                     "textureLoad.f32",
@@ -14704,6 +14887,12 @@ impl<'a> Lower<'a> {
                     x
                 }
             };
+            let x = if let Some(valid) = valid_ray {
+                let black = self.s.m.f32(0);
+                self.s.m.select(c, valid, x, black)
+            } else {
+                x
+            };
             xs.push(if *d16 {
                 // shortcut: d16 results are taken as floats, rounded to nearest even by
                 // the memory unit (not by MODE, untested); integer formats would keep 16 bits.
@@ -14732,6 +14921,39 @@ impl<'a> Lower<'a> {
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
+    }
+
+    /// CS_TemporalResolve2_Water (TibixDev, iceboerg00/larp-amd #720). A miss
+    /// leaves its radiance texel unwritten in aliased memory. Use the same mip
+    /// and coordinates to reject it so the search can try the next neighbor.
+    fn water_ray_valid(&mut self, radiance: &Source, args: &mut [V]) -> Option<V> {
+        let Source::Loaded { load, .. } = radiance else {
+            return None;
+        };
+        let param = self.scalar.get(load)?.param;
+        let (slot, dword) = super::by_hash::water_ray_view(
+            self.table_place(radiance),
+            self.x.native.layout.get(param)?.user_data,
+            &self.x.native.used,
+        )?;
+        let Val::I32(base) = self.user(param, 0) else {
+            return None;
+        };
+        // As in note_slot, the host tracks a texture by its 32-byte entry.
+        self.slot_entries.insert((slot, dword / 8));
+        let offset = self.s.m.i32(dword * 4);
+        let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
+        let index = self.heap_slot(RootType::Table, address, false);
+        // The caller's args keep the radiance texture's handle: only the ray-ID
+        // load below uses the ray-ID view, or the radiance load that follows
+        // would read the ray-ID texture.
+        let radiance_handle = args[0];
+        args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
+        let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, args);
+        args[0] = radiance_handle;
+        let id = self.s.m.extract(self.cur, result, 0);
+        Some(water_ray_accepted(&mut self.s, self.cur, id))
     }
 
     /// Whether `inst` is an `image_load`/`image_load_mip` (non-d16) whose
@@ -15861,9 +16083,15 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if let Some(&next) = self.latch_next.get(&b) {
+                    // A guarded instruction in the latch may have split its DXIL block.
+                    self.counters.get_mut(&t).expect("header").1.push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -15947,6 +16175,10 @@ impl<'a> Lower<'a> {
                         }
                         if way.to == taken {
                             self.s.m.bin(self.cur, Bin::Or, cond, out)
+                        } else if self.latch_guards.contains_key(&b) {
+                            // Preserve the adjusted way without negating a compare.
+                            let no = self.s.m.bool(false);
+                            self.s.m.select(self.cur, out, no, cond)
                         } else {
                             let t = self.s.m.bool(true);
                             let stay = self.s.m.bin(self.cur, Bin::Xor, out, t);
@@ -15966,6 +16198,13 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if let Some(&guard) = self.latch_guards.get(&b) {
+                    // Use the normalized branch (including any wide vote or gone wave).
+                    let on_true = taken == guard.latch;
+                    let (op, test) = if on_true { (Bin::And, pred::IULT) } else { (Bin::Or, pred::IUGE) };
+                    let (check, next) = self.count_ahead(guard.header, test, guard.has_body, Some((cond, on_true)));
+                    self.latch_next.insert(guard.latch, next);
+                    self.s.m.bin(self.cur, op, cond, check)
                 } else {
                     cond
                 };
@@ -16018,6 +16257,14 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (check, next) = self.count_ahead(to, p, false, None);
+        self.counters.get_mut(&to).expect("header").1.push((next, self.cur));
+        check
+    }
+
+    /// Work inside the latch is still to come, so test the current count.
+    /// A jump-only latch has already done this iteration's work.
+    fn count_ahead(&mut self, to: usize, p: u8, has_body: bool, branch: Option<(V, bool)>) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
@@ -16040,23 +16287,28 @@ impl<'a> Lower<'a> {
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
+        let checked = if has_body { phi } else { next };
+        let over = self.s.m.cmp(c, p, checked, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
             // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+            let at_limit = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, checked, limit) };
+            // A natural exit exactly at the limit is not a report. Avoid
+            // complementing the original compare with XOR on either arm.
+            let stop = if let Some((cond, on_true)) = branch {
+                let no = self.s.m.bool(false);
+                let (yes, no) = if on_true { (at_limit, no) } else { (no, at_limit) };
+                self.s.m.select(c, cond, yes, no)
+            } else {
+                at_limit
+            };
             let at = self.begin_guarded(Some(stop));
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
         }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        (over, next)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -16154,6 +16406,8 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // A limit exit need not satisfy the original predicate.
+                    && !self.latch_guards.contains_key(&q)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));
@@ -17302,4 +17556,12 @@ pub(crate) fn env_switch_value(value: Option<&str>) -> bool {
         Some(s) => !(s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false")),
         None => true,
     }
+}
+
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(super) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
 }

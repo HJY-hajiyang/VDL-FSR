@@ -3982,6 +3982,10 @@ struct Entry<S = Arc<Shadow>> {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+    /// Packed timestamp when this entry's copy was proactively trimmed (`0` if not).
+    trimmed: u64,
+    /// True once a proactively trimmed copy had to be re-created (`made_again`).
+    back: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -3991,6 +3995,109 @@ struct Entry<S = Arc<Shadow>> {
 static BUFFERS: RwLock<BTreeMap<(u64, usize), Entry>> = RwLock::new(BTreeMap::new());
 
 type Buffers = BTreeMap<(u64, usize), Entry>;
+
+fn made_again_whole(shadow: &Shadow) -> bool {
+    let Some(card) = &shadow.card else { return false };
+    if shadow.owned
+        || shadow.window
+        || shadow.taken
+        || shadow.pieces
+        || shadow.fed
+        || shadow.uploaded.is_some()
+        || shadow.readback.is_some()
+    {
+        return false;
+    }
+    if card.has_dirty.load(Ordering::Acquire)
+        || card.has_sent.load(Ordering::Acquire)
+        || shadow.writes_pending()
+    {
+        return false;
+    }
+    card.before.try_lock().is_ok_and(|g| g.is_none())
+}
+
+fn copy_held(shadow: &Arc<Shadow>, _entry: &Entry) -> bool {
+    Arc::strong_count(shadow) > 1 || crate::host::references(&shadow.buffer) > 1
+}
+
+/// Offers idle card-backed title buffer copies to the proactive VRAM trimmer
+/// (`Kind::Shadow`). Strictly non-blocking (`BUFFERS.try_read()`).
+pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<crate::cardmem::trim::Candidate>) {
+    let Ok(map) = BUFFERS.try_read() else { return };
+    let (mut total, mut card, mut whole, mut cold, mut held) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    for (key, entry) in map.iter() {
+        let Some(shadow) = &entry.shadow else { continue };
+        total += 1;
+        if shadow.card.is_some() {
+            card += 1;
+        }
+        if !made_again_whole(shadow) {
+            continue;
+        }
+        whole += 1;
+        let used = shadow.used.load(Ordering::Acquire);
+        if !crate::host::long_ago(used, ms, frames) {
+            continue;
+        }
+        let bytes = shadow.card.as_ref().map_or(shadow.len, |c| c.size);
+        let is_held = copy_held(shadow, entry);
+        cold += 1;
+        if is_held {
+            held += 1;
+        }
+        out.push(crate::cardmem::trim::Candidate {
+            kind: crate::cardmem::trim::Kind::Shadow,
+            key: [key.0, key.1 as u64],
+            used,
+            bytes,
+            held: is_held,
+            back: entry.back,
+        });
+    }
+    crate::cardmem::trim::note_shadow_scan(total, card, whole, cold, held);
+    crate::cardmem::trim::note_offer(crate::cardmem::trim::Kind::Shadow, cold, held);
+}
+
+/// Evicts chosen cold card-backed title buffer copies after re-verifying
+/// re-creatability, TOCTOU `used == c.used`, and `!copy_held`. Invalidates the
+/// buffer address range in `descriptor::stage::changed` and returns payloads
+/// for retirement strictly outside `BUFFERS.write()`.
+pub(crate) fn trim_let_go(chosen: &[crate::cardmem::trim::Candidate]) -> crate::cardmem::trim::Gone {
+    let now = crate::host::moment().max(1);
+    let mut gone = crate::cardmem::trim::Gone::none();
+    let mut retired: Vec<(u64, Arc<Shadow>)> = Vec::new();
+    {
+        let Ok(mut map) = BUFFERS.try_write() else { return gone };
+        if map.is_empty() {
+            return gone;
+        }
+        OPENED.fetch_add(1, Ordering::Release);
+        for c in chosen {
+            let key = (c.key[0], c.key[1] as usize);
+            let Some(entry) = map.get_mut(&key) else { continue };
+            let entry_end = entry.end;
+            let free = entry.shadow.as_ref().is_some_and(|s| {
+                made_again_whole(s)
+                    && s.used.load(Ordering::Acquire) == c.used
+                    && !copy_held(s, entry)
+            });
+            if !free {
+                continue;
+            }
+            if let Some(shadow) = entry.shadow.take() {
+                entry.trimmed = now;
+                crate::descriptor::stage::changed(key.0, entry_end);
+                let bytes = shadow.card.as_ref().map_or(shadow.len, |c| c.size);
+                retired.push((bytes, shadow));
+            }
+        }
+    }
+    for (bytes, shadow) in retired {
+        gone.push(bytes, shadow);
+    }
+    gone
+}
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
@@ -4231,7 +4338,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         insert_entry(
             &mut map,
             (start, resource),
-            Entry { end, shadow: None, taken, upload, object },
+            Entry { end, shadow: None, taken, upload, object, trimmed: 0, back: false },
             &mut told,
             &mut stale,
         );
@@ -5341,6 +5448,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             let old = if stale { entry.shadow.take() } else { None };
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
+            }
+            let trimmed = std::mem::take(&mut entry.trimmed);
+            if trimmed != 0 {
+                entry.back = true;
+                crate::cardmem::trim::made_again(crate::cardmem::trim::Kind::Shadow, trimmed);
             }
             entry.shadow = Some(copy.clone());
             drop(map);

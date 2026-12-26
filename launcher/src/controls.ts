@@ -1,4 +1,4 @@
-﻿import type { Definition, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
+import type { Definition, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
 
 const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
   play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
@@ -377,7 +377,7 @@ export const postfxFields: string[] = [
 export const cameraFields: string[] = ['first_person', 'first_person_fov']
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'draw_scale', 'crowd_density', 'traffic_density']
+export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'rain_fix', 'weatherFix', 'draw_scale', 'crowd_density', 'traffic_density', 'full_reflections']
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
@@ -389,7 +389,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
@@ -493,6 +493,20 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'default', label: 'Full', matches: ['default', 'full'] },
     { value: '1 level down', label: '−1 Level' },
     { value: '2 levels down', label: '−2 Levels' },
+  ],
+  texture_sharpness: [
+    { value: 'default', label: 'Sharp', matches: ['default', 'sharp'] },
+    { value: 'soft', label: 'Soft' },
+    { value: 'off', label: 'Off' },
+  ],
+  rain_fix: [
+    { value: 'default', label: 'Default' },
+    { value: 'on', label: 'On' },
+    { value: 'off', label: 'Off' },
+  ],
+  full_reflections: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   taa: [
     { value: 'default', label: 'Auto' },

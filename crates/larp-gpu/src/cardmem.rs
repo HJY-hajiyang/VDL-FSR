@@ -49,6 +49,7 @@ use std::time::{Duration, Instant};
 use crate::hostmem::Pool;
 
 pub(crate) mod placeline;
+pub(crate) mod trim;
 
 /// What may be done with a pool's memory when the use nears the target
 /// (module comment), in the order it is done.
@@ -198,6 +199,24 @@ fn refresh_look(l: &mut Look) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// Side-effect-free VRAM figures snapshot for the background trimmer and
+/// synchronous OOM reclaim:
+/// - `fresh == false`: reads the latest cached `LOOK` figures via `try_lock()`
+///   without issuing extra DXGI queries or blocking render threads.
+/// - `fresh == true`: queries `video_memory()` directly without mutating
+///   `LOOK` or the deferred-trim flags.
+pub(crate) fn figures_readonly(fresh: bool) -> Option<Figures> {
+    if !fresh {
+        return LOOK.try_lock().ok().and_then(|l| l.figures);
+    }
+    let asked = ASKED.load(Relaxed);
+    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
+        budget: if asked == 0 { system } else { system.min(asked) },
+        system,
+        used,
+    })
 }
 
 /// The card's figures when it reports a usable budget.
@@ -470,6 +489,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if paging_stalled {
         p.paging_stalled();
         URGENT_TRIM.store(true, Relaxed);
+        trim::wake();
     }
     let card_over = paging_stalled || card.is_some_and(|f| f.used > f.target());
     let card_over_budget = paging_stalled || card.is_some_and(|f| f.used > f.budget);
@@ -479,6 +499,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_over_budget }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        trim::wake();
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -864,7 +885,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED],
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
-    )
+    ) + &trim::summary_line()
 }
 
 #[cfg(test)]

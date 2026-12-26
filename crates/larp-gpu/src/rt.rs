@@ -251,6 +251,98 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the dispatches that trace are held back now (dropped, as before [`Ready`]): for
+/// `LARP_RT_HOLD_FRAMES` frames from the first one that traces, and again from the first after
+/// [`HOLD_GAP`] frames with none in which the title built or rehydrated at least
+/// [`HOLD_WORLD_BUILDS`] bottom levels (a loading screen, [`rearm`]).
+///
+/// The default is 60 frames on an AMD host that is not RDNA 4, else 0 ([`default_hold_frames`]):
+/// the hold is the workaround for the device hang seen on an RX 7600 (RDNA 3) at the first
+/// frames that traced entering the world. On RDNA 4 it is off by default: the dropped frames
+/// leave no ray-traced shadows or reflections for about a second on entering the world (a shadow
+/// delay), and vdk 0.9.2 runs the same title there with no hold and no hang.
+///
+/// A gap without such builds (the pause menu, the map, the phone, a minimized window) does not
+/// hold them back: the world is the one already traced, and 60 frames without the title's ray
+/// tracing passes left their outputs and the denoiser's history unwritten, shown as coloured
+/// blotches over the scene and no sun shadows for about a second after closing the menu.
+fn held() -> bool {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("LARP_RT_HOLD_FRAMES").ok().and_then(|v| v.trim().parse().ok());
+        let n = asked.unwrap_or_else(|| {
+            default_hold_frames(larp_shader::emit::host_is_amd(), larp_shader::emit::host_is_rdna4())
+        });
+        if n > 0 {
+            tracing::info!(
+                frames = n,
+                "host ray tracing: the first frames that trace after a stretch without are held back \
+                 (LARP_RT_HOLD_FRAMES)"
+            );
+        }
+        n
+    });
+    if frames == 0 {
+        return false;
+    }
+    static START: AtomicU64 = AtomicU64::new(0);
+    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_BUILDS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::frame::current();
+    let builds = WORLD_BUILDS.load(Ordering::Relaxed);
+    let last = LAST.swap(now, Ordering::Relaxed);
+    let last_builds = LAST_BUILDS.swap(builds, Ordering::Relaxed);
+    if rearm(now, last, builds.wrapping_sub(last_builds)) {
+        START.store(now, Ordering::Relaxed);
+    }
+    now < START.load(Ordering::Relaxed).saturating_add(frames)
+}
+
+/// Frames [`held`] holds back by default: 60 on an AMD host that is not RDNA 4 (the RX 7600
+/// device hang the hold is for), 0 elsewhere (on RDNA 4 the hold delays the ray-traced shadows
+/// and reflections on entering the world, and no hang is seen there without it).
+fn default_hold_frames(amd: bool, rdna4: bool) -> u64 {
+    if amd && !rdna4 { 60 } else { 0 }
+}
+
+#[cfg(test)]
+#[test]
+fn the_hold_is_on_by_default_for_rdna3_but_not_for_rdna4() {
+    assert_eq!(default_hold_frames(true, false), 60);
+    assert_eq!(default_hold_frames(true, true), 0);
+    assert_eq!(default_hold_frames(false, false), 0);
+    assert_eq!(default_hold_frames(false, true), 0);
+}
+
+/// Whether [`held`] starts holding back again at frame `now`, the last dispatch that traced
+/// having been at frame `last` (`u64::MAX`: none yet), with `builds` bottom levels built or
+/// rehydrated since: at the first, and after a gap of more than [`HOLD_GAP`] frames in which
+/// the title loaded a world ([`HOLD_WORLD_BUILDS`]).
+fn rearm(now: u64, last: u64, builds: u64) -> bool {
+    last == u64::MAX || (now > last.saturating_add(HOLD_GAP) && builds >= HOLD_WORLD_BUILDS)
+}
+
+#[cfg(test)]
+#[test]
+fn the_hold_rearms_after_a_loading_screen_but_not_after_a_menu() {
+    assert!(rearm(100, u64::MAX, 0));
+    assert!(!rearm(101, 100, 0));
+    assert!(!rearm(130, 100, 5_000));
+    assert!(!rearm(2_000, 100, 0));
+    assert!(!rearm(2_000, 100, HOLD_WORLD_BUILDS - 1));
+    assert!(rearm(2_000, 100, HOLD_WORLD_BUILDS));
+}
+
+/// Frames without a dispatch that traces after which [`held`] may hold the next ones back again.
+const HOLD_GAP: u64 = 30;
+
+/// Bottom levels built or rehydrated during such a gap from which it is a world being loaded
+/// (and the next tracing frames are held back), not a menu over the same world.
+const HOLD_WORLD_BUILDS: u64 = 256;
+
+/// Bottom levels built or rehydrated by the title, for the process's life: read by [`held`].
+static WORLD_BUILDS: AtomicU64 = AtomicU64::new(0);
+
 fn raytracing_support(query: windows::core::Result<D3D12_RAYTRACING_TIER>) -> windows::core::Result<bool> {
     query.map(|tier| tier.0 >= D3D12_RAYTRACING_TIER_1_1.0)
 }
@@ -2639,6 +2731,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     #[cfg(not(feature = "diagnostics"))]
     let _ = view;
     let ready = made();
+    if ready.is_some() && held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     let Some(ready) = ready else {
         count(hash, P_DROPPED);
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3573,7 +3669,7 @@ fn slot_owners(
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || held() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -5663,6 +5759,9 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
             into.recording.put(m, b.dest, into.list, b.structure);
             into.descs.push((b.desc, b.k, at));
             C[b.counter].fetch_add(1, Ordering::Relaxed);
+            if matches!(b.counter, C_BUILDS | C_REHYDRATES) {
+                WORLD_BUILDS.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             into.published.push((b.k, b.updating));
         }

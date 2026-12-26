@@ -552,6 +552,14 @@ pub(crate) struct Stage {
     pub(crate) root_srvs: Vec<(u8, u32)>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// Promoted native root CBVs: (table slot, entry, ours).
+    pub(crate) promoted_cbvs: Vec<(u8, u32, u32)>,
+    /// Promoted native root SRVs: (srv idx, table slot, entry, max bytes, ours).
+    pub(crate) promoted_srvs: Vec<(u8, u8, u32, u32, u32)>,
+    /// Promoted table SRVs: (t reg, shift idx, table slot, entry, encoded shape, ours).
+    pub(crate) promoted_table_srvs: Vec<(u8, u8, u8, u32, u8, u32)>,
+    /// Promoted table UAVs: (u reg, shift idx, table slot, entry, encoded shape, ours).
+    pub(crate) promoted_table_uavs: Vec<(u8, u8, u8, u32, u8, u32)>,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -902,6 +910,10 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                promoted_cbvs: Vec::new(),
+                promoted_srvs: Vec::new(),
+                promoted_table_srvs: Vec::new(),
+                promoted_table_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
@@ -1034,7 +1046,29 @@ impl HostPipeline {
                     } else {
                         D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
                     };
-                    out.push((slot, params.len() as u32));
+                    let param_idx = params.len() as u32;
+                    if kind == D3D12_ROOT_PARAMETER_TYPE_CBV
+                        && slot >= larp_shader::emit::PROMOTED_CBV_BASE
+                        && let Some(&(_, table_slot, entry)) =
+                            t.promoted_cbvs.iter().find(|&&(b_reg, _, _)| b_reg == slot)
+                    {
+                        stage.promoted_cbvs.push((table_slot, entry, param_idx));
+                    } else if kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                        && slot >= larp_shader::emit::PROMOTED_SRV_BASE
+                        && slot < larp_shader::emit::sites::SLOT_RTAS
+                        && let Some(&(_, table_slot, entry, max_bytes)) =
+                            t.promoted_srvs.iter().find(|&&(t_reg, _, _, _)| t_reg == slot)
+                    {
+                        stage.promoted_srvs.push((
+                            slot - larp_shader::emit::PROMOTED_SRV_BASE,
+                            table_slot,
+                            entry,
+                            max_bytes,
+                            param_idx,
+                        ));
+                    } else {
+                        out.push((slot, param_idx));
+                    }
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: kind,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1047,6 +1081,78 @@ impl HostPipeline {
                         ShaderVisibility: visibility,
                     });
                 }
+            }
+            // Promoted table SRVs: one descriptor table range over their registers in space2.
+            if !t.promoted_table_srvs.is_empty() {
+                let first = t.promoted_table_srvs.iter().map(|e| e.0).min().unwrap_or(0);
+                let last = t.promoted_table_srvs.iter().map(|e| e.0).max().unwrap_or(0);
+                let count = last.checked_sub(first)?.checked_add(1)?;
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(first),
+                    RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param = params.len() as u32;
+                for &(t_reg, table_slot, entry, encoded_shape) in &t.promoted_table_srvs {
+                    let shift_idx = if encoded_shape & 0x7F == 11 {
+                        15u8.saturating_sub(t_reg)
+                    } else {
+                        0xFF
+                    };
+                    stage
+                        .promoted_table_srvs
+                        .push((t_reg, shift_idx, table_slot, entry, encoded_shape, param));
+                }
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            // Promoted table UAVs: one descriptor table range over their registers in space2.
+            if !t.promoted_table_uavs.is_empty() {
+                let first = t.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
+                let last = t.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
+                let count = last.checked_sub(first)?.checked_add(1)?;
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: u32::from(count),
+                    BaseShaderRegister: u32::from(first),
+                    RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                let param = params.len() as u32;
+                for &(u_reg, table_slot, entry, encoded_shape) in &t.promoted_table_uavs {
+                    let shift_idx = if encoded_shape & 0x3F == 11 {
+                        15u8.saturating_sub(t.raw_uav_shift_base).saturating_sub(u_reg)
+                    } else {
+                        0xFF
+                    };
+                    stage
+                        .promoted_table_uavs
+                        .push((u_reg, shift_idx, table_slot, entry, encoded_shape, param));
+                }
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1714,7 +1820,7 @@ fn root_flags(
 enum RootParamKey {
     Constants { reg: u32, space: u32, count: u32, vis: i32 },
     Descriptor { kind: i32, reg: u32, space: u32, flags: i32, vis: i32 },
-    Table1 { range_type: i32, reg: u32, space: u32, flags: i32, vis: i32 },
+    Table1 { range_type: i32, reg: u32, count: u32, space: u32, flags: i32, vis: i32 },
 }
 
 #[derive(Hash, PartialEq, Eq)]
@@ -1776,6 +1882,7 @@ fn root_key(
                         RootParamKey::Table1 {
                             range_type: r.RangeType.0,
                             reg: r.BaseShaderRegister,
+                            count: r.NumDescriptors,
                             space: r.RegisterSpace,
                             flags: r.Flags.0,
                             vis: p.ShaderVisibility.0,

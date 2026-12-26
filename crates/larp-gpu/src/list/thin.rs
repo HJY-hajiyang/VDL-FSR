@@ -48,8 +48,8 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -291,6 +291,7 @@ impl Front {
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
         recording.handed.fetch_add(1, Release);
+        recording.handed_words.fetch_add(words.len() as u64, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
@@ -486,6 +487,90 @@ fn priority_mode() -> PriorityMode {
     *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
 }
 
+fn default_on_flag(asked: Option<&str>) -> bool {
+    !asked.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// `LARP_THIN_LARGEST_FIRST` (default on): of the recordings a submission
+/// waits for, translate the largest first; the same size order picks a large
+/// recording behind small ones (`early_large`).
+fn largest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_LARGEST_FIRST").ok().as_deref()))
+}
+
+/// `LARP_THIN_EARLY_LARGE` (default on): a large recording behind small ones
+/// in the ready queue is taken early, alternating with the front so none
+/// starves (adapted from vdk 0.9.2, `list/thin.rs` `EarlyLarge`).
+fn early_large_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_EARLY_LARGE").ok().as_deref()))
+}
+
+/// `LARP_THIN_PRIORITY_HOLD` (default on): a raised translator is not lowered
+/// while a submission still waits for a queued recording, nor just before it
+/// parks (lowering on a busy processor takes the thread off its core).
+fn priority_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_PRIORITY_HOLD").ok().as_deref()))
+}
+
+/// Whether a blocked submission's recording still waits in the ready queue.
+fn urgent_queued() -> bool {
+    WAITING_ON_TRANSLATORS.load(Acquire) != 0
+        && held(&READY).iter().any(|r| r.required.load(Acquire) || r.waiters.load(Acquire) != 0)
+}
+
+/// Whether the next pick takes the front (after one that took a large
+/// recording early). Only touched under `READY`'s lock.
+static FRONT_TURN: AtomicBool = AtomicBool::new(false);
+
+/// A worker's next recording from the ready queue: one a submission waits
+/// for first (the largest of them with `largest_first`), else with
+/// `early_large` a large recording behind small ones.
+fn pick_ready(ready: &mut VecDeque<Arc<Recording>>) -> Option<Arc<Recording>> {
+    let by_size = largest_first();
+    if by_size {
+        if let Some(index) = ready
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.required.load(Acquire))
+            .max_by_key(|(_, r)| r.remaining_work())
+            .map(|(i, _)| i)
+        {
+            return ready.remove(index);
+        }
+    } else if let Some(index) = ready.iter().position(|r| r.required.load(Acquire)) {
+        return ready.remove(index);
+    }
+    if !by_size || !early_large_on() || ready.len() < 2 {
+        return ready.pop_front();
+    }
+    if FRONT_TURN.swap(false, Relaxed) {
+        return ready.pop_front();
+    }
+    let mut best = 0;
+    let mut front = 0;
+    let mut largest = 0;
+    for (i, r) in ready.iter().take(8).enumerate() {
+        if r.demanded() {
+            return ready.pop_front();
+        }
+        let words = r.remaining_work();
+        if i == 0 {
+            front = words;
+        } else if words >= 1536 && words / 2 >= front && words > largest && !r.abandoned.load(Acquire) {
+            best = i;
+            largest = words;
+        }
+    }
+    if best == 0 {
+        return ready.pop_front();
+    }
+    FRONT_TURN.store(true, Relaxed);
+    ready.remove(best)
+}
+
 #[inline]
 fn pack_owner(slot: usize, epoch: u64) -> u64 {
     ((slot as u64) + 1) | (epoch << 8)
@@ -562,9 +647,19 @@ fn set_thread_level_os(handle: usize, is_self: bool, level: i32) -> bool {
     unsafe { SetThreadPriority(target, level) != 0 }
 }
 
+/// Tail boost's level: `HIGHEST` (+2) raised, `ABOVE_NORMAL` (+1) lowered.
+/// The submitter raises a live duplicate; only the worker restores itself.
+fn set_tail_priority_os(handle: usize, raise: bool) -> bool {
+    let level = if raise { 2 } else { 1 };
+    set_thread_level_os(handle, !raise, level)
+}
+
 struct WorkerCtrl {
     handle: usize,
     boosted: bool,
+    /// Holds the +2 tail boost of this worker (`TailBoost`); dropping it
+    /// releases the tail ownership.
+    tail: Option<TailPermit>,
 }
 
 /// Per-worker priority-inheritance slot.
@@ -582,7 +677,11 @@ struct WorkerSlot {
 
 impl WorkerSlot {
     const fn new() -> Self {
-        Self { epoch: AtomicU64::new(0), boosted: AtomicBool::new(false), ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }) }
+        Self {
+            epoch: AtomicU64::new(0),
+            boosted: AtomicBool::new(false),
+            ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false, tail: None }),
+        }
     }
 
     fn register_current_thread(&self) {
@@ -653,11 +752,19 @@ impl WorkerSlot {
         let restored = set_prio(ctrl.handle, true, false) || (ctrl.handle != 0 && set_prio(0, true, false));
         if !restored {
             // Keep the boost recorded for a later work cycle.
+            let tail = ctrl.tail.is_some();
             drop(ctrl);
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| tracing::warn!("deferred lists: could not restore normal worker priority"));
+            if tail {
+                static TAIL_WARNED: std::sync::Once = std::sync::Once::new();
+                TAIL_WARNED.call_once(|| tracing::warn!("deferred lists: could not lower tail priority, keeping the permit"));
+            } else {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| tracing::warn!("deferred lists: could not restore normal worker priority"));
+            }
             return false;
         }
+        // Also releases a +2 donation on a successful retry after a failed restore.
+        ctrl.tail = None;
         ctrl.boosted = false;
         self.boosted.store(false, Release);
         true
@@ -674,6 +781,147 @@ pub(crate) fn boosts() -> u64 {
     BOOSTS.load(Relaxed)
 }
 
+/// `LARP_THIN_EARLY_PRIORITY` (default on): a blocking submission marks its
+/// recordings as required as soon as it is known (at the start of
+/// [`submitted`]), so workers already awake pick them first; off: only once a
+/// title thread has waited on them.
+fn early_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| default_on_flag(std::env::var("LARP_THIN_EARLY_PRIORITY").ok().as_deref()))
+}
+
+/// A narrower experiment than vdk's #3604: one existing demand donation may
+/// go from +1 to +2 after a submission's wait timeout on the same required
+/// recording. Only translators qualify. Ported from vdk 0.9.2 `list/thin.rs`.
+#[derive(Default)]
+struct TailBoost {
+    owner: Arc<AtomicU64>,
+    grants: AtomicU64,
+    writers: AtomicUsize,
+}
+
+/// Installed and released under the worker's priority lock. Keep ownership
+/// through failed OS calls so a second worker can never acquire +2 as well.
+struct TailPermit(Arc<AtomicU64>);
+
+impl Drop for TailPermit {
+    fn drop(&mut self) {
+        self.0.store(0, Release);
+    }
+}
+
+/// A global table rewrite may hold lanes which a translator needs at a draw.
+/// Exclude new upgrades until the writer has released those lanes.
+struct TailWriter(&'static TailBoost);
+
+impl Drop for TailWriter {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, Release);
+    }
+}
+
+/// `LARP_THIN_TAIL_BOOST` (default on in `Demand` priority mode): the awaited
+/// translator of a required recording goes to `HIGHEST` (+2) after a wait
+/// timeout, until the recording ends (or the worker is restored).
+fn tail_boost() -> Option<&'static TailBoost> {
+    static TAIL: OnceLock<Option<TailBoost>> = OnceLock::new();
+    TAIL.get_or_init(|| {
+        let asked = std::env::var("LARP_THIN_TAIL_BOOST").ok();
+        TailBoost::requested(asked.as_deref(), priority_mode()).then(TailBoost::default)
+    })
+    .as_ref()
+}
+
+impl TailBoost {
+    fn requested(asked: Option<&str>, mode: PriorityMode) -> bool {
+        mode == PriorityMode::Demand && default_on_flag(asked)
+    }
+
+    fn writer(&'static self) -> TailWriter {
+        self.writers.fetch_add(1, SeqCst);
+        TailWriter(self)
+    }
+
+    // Paired with the upgrade's publication and writer check below. A
+    // rewrite either prevents the +2 or matches it before taking any lane.
+    fn writer_needs_highest(&self) -> bool {
+        self.owner.load(SeqCst) != 0
+    }
+
+    fn timed_out(
+        &self,
+        rec: &Recording,
+        token: u64,
+        slots: &[WorkerSlot],
+        set: impl FnOnce(usize, bool) -> bool,
+    ) -> bool {
+        let Some((slot, epoch)) = unpack_owner(token) else { return false };
+        let Some(worker) = slots.get(slot) else { return false };
+        if epoch & 1 == 0 || self.owner.load(Relaxed) != 0 || self.writers.load(Relaxed) != 0
+            || !rec.required.load(Acquire)
+        {
+            return false;
+        }
+        // Never wait for a worker to give up its priority lock on this path.
+        let Ok(mut ctrl) = worker.ctrl.try_lock() else { return false };
+        if !ctrl.boosted || ctrl.handle == 0 || rec.owner.load(Acquire) != token
+            || rec.done() || self.owner.compare_exchange(0, token, SeqCst, Relaxed).is_err()
+        {
+            return false;
+        }
+        // As in boost_if_epoch_with: publish before the epoch check. Either
+        // the owner has already ended or its finish sees us and takes ctrl
+        // before it can start a successor or park at +1.
+        if worker.epoch.load(SeqCst) != epoch || self.writers.load(SeqCst) != 0 || !set(ctrl.handle, true) {
+            self.owner.store(0, Release);
+            return false;
+        }
+        ctrl.tail = Some(TailPermit(self.owner.clone()));
+        self.grants.fetch_add(1, Relaxed);
+        BOOSTS.fetch_add(1, Relaxed);
+        true
+    }
+
+    /// Called after end_recording on the worker. If the streaming budget
+    /// already brought it to NORMAL there is nothing to restore.
+    fn finish(
+        &self,
+        worker: &WorkerSlot,
+        token: u64,
+        set: impl FnMut(usize, bool) -> bool,
+        normal: impl FnOnce() -> bool,
+    ) {
+        if self.owner.load(SeqCst) != token {
+            return;
+        }
+        let ctrl = held(&worker.ctrl);
+        if self.owner.load(Acquire) != token {
+            return; // a failed or stale donation
+        }
+        lower_tail(ctrl, set, normal);
+    }
+}
+
+/// Lowers a +2 tail worker back to +1 (`ABOVE_NORMAL`, the ordinary demand
+/// boost); if that fails, restores it to `NORMAL`.
+fn lower_tail(
+    mut ctrl: MutexGuard<'_, WorkerCtrl>,
+    mut set: impl FnMut(usize, bool) -> bool,
+    normal: impl FnOnce() -> bool,
+) {
+    if ctrl.tail.is_none() {
+        return;
+    }
+    // +2 to +1 keeps the ordinary donation and its accounting.
+    if set(ctrl.handle, false) || set(0, false) {
+        ctrl.tail = None;
+        return;
+    }
+    drop(ctrl);
+    // NORMAL accounts for the donation and releases the permit itself.
+    normal();
+}
+
 /// Clears a worker's ownership of a recording, also on unwind.
 struct OwnerGuard<'a> {
     owner: &'a AtomicU64,
@@ -685,6 +933,9 @@ impl Drop for OwnerGuard<'_> {
     fn drop(&mut self) {
         let _ = self.owner.compare_exchange(self.token, 0, Release, Relaxed);
         self.worker.end_recording();
+        if let Some(tail) = tail_boost() {
+            tail.finish(self.worker, self.token, set_tail_priority_os, || self.worker.ensure_normal());
+        }
     }
 }
 
@@ -745,6 +996,12 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// Words handed over, and translated ([`Self::remaining_work`]).
+    handed_words: AtomicU64,
+    translated_words: AtomicU64,
+    /// A submission waits for it (`LARP_THIN_LARGEST_FIRST` /
+    /// `LARP_THIN_PRIORITY_HOLD` scheduling).
+    required: AtomicBool,
     /// The `larp-list-*` worker translating it now ([`pack_owner`]; 0: none,
     /// or a title thread). A waiter raises that worker ([`boost_owner`]).
     owner: AtomicU64,
@@ -778,12 +1035,28 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            handed_words: AtomicU64::new(0),
+            translated_words: AtomicU64::new(0),
+            required: AtomicBool::new(false),
             owner: AtomicU64::new(0),
         }
     }
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// Words handed over not yet translated: the size heuristic of
+    /// `largest_first` / `early_large` scheduling (atomics only: called under
+    /// the ready queue's lock).
+    fn remaining_work(&self) -> u64 {
+        self.handed_words.load(Relaxed).saturating_sub(self.translated_words.load(Relaxed))
+    }
+
+    /// Whether a submission or a title thread waits for it.
+    #[inline]
+    fn demanded(&self) -> bool {
+        self.required.load(Acquire) || self.waiters.load(Acquire) != 0
     }
 
     /// The list of ours it went to (null: none yet).
@@ -813,6 +1086,7 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
+        let wait_start = std::time::Instant::now();
         loop {
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -832,11 +1106,24 @@ impl Recording {
             let _awaiting = AwaitingTranslators::begin();
             boost_owner(self);
             self.waiters.fetch_add(1, AcqRel);
+            let candidate = tail_boost().map(|tail| (tail, self.owner.load(Acquire)));
             // (Timed: a chunk handed after the check is told too, but a
             // claim of ours races the thread that takes it.)
             let res = self.moved.wait_timeout(inner, std::time::Duration::from_millis(2));
             self.waiters.fetch_sub(1, Release);
+            let notified = res.as_ref().is_ok_and(|(_, r)| !r.timed_out());
             drop(res);
+            if !notified {
+                // A full 5 ms of waiting: one existing +1 donation may go to +2.
+                if wait_start.elapsed() >= std::time::Duration::from_millis(5)
+                    && let Some((tail, token)) = candidate
+                {
+                    tail.timed_out(self, token, &WORKER_SLOTS, set_tail_priority_os);
+                }
+                if !early_priority() {
+                    self.required.store(true, Release);
+                }
+            }
         }
     }
 
@@ -856,8 +1143,10 @@ impl Recording {
             let (chunk, wake_done) = {
                 let mut inner = held(&self.inner);
                 if let Some((done_chunk, closed)) = prev.take() {
+                    let done_words = done_chunk.len() as u64;
                     inner.kept.push(done_chunk);
                     self.translated.fetch_add(1, Release);
+                    self.translated_words.fetch_add(done_words, Release);
                     let wake = self.waiters.load(Acquire) != 0;
                     if closed {
                         inner.closed = true;
@@ -870,6 +1159,7 @@ impl Recording {
                             Vec::new()
                         };
                         self.done.store(true, Release);
+                        self.required.store(false, Release);
                         drop(inner);
                         give_back(kept);
                         if !refs.is_empty() {
@@ -1023,9 +1313,11 @@ fn start() {
                 let recording = {
                     let mut ready = held(&READY);
                     loop {
-                        if let Some(r) = ready.pop_front() {
+                        if let Some(r) = pick_ready(&mut ready) {
                             break r;
                         }
+                        // A parked worker is never left raised.
+                        slot.ensure_normal();
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
@@ -1035,8 +1327,12 @@ fn start() {
                     let _owner = OwnerGuard { owner: &recording.owner, worker: slot, token };
                     recording.run_guarded();
                 }
-                // Back to NORMAL before the next (maybe background) recording.
-                slot.ensure_normal();
+                // Back to NORMAL before the next (maybe background) recording,
+                // except while a submission still waits for a queued one
+                // (`LARP_THIN_PRIORITY_HOLD`): it is raised again at once.
+                if !(priority_hold() && urgent_queued()) {
+                    slot.ensure_normal();
+                }
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
@@ -1046,6 +1342,12 @@ fn start() {
     tracing::info!(
         threads = n,
         priority = mode.label(),
+        largest_first = largest_first(),
+        early_large = early_large_on(),
+        priority_hold = priority_hold(),
+        early_priority = early_priority(),
+        tail_boost = tail_boost().is_some(),
+        disable_throttling = mode.disable_throttling(),
         cores = if fast_cores { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
@@ -1130,6 +1432,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     if !pending.is_empty() {
         let _awaiting = AwaitingTranslators::begin();
+        if early_priority() {
+            for rec in &pending {
+                rec.required.store(true, Release);
+            }
+        }
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
@@ -1159,7 +1466,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
+        let wait_started = std::time::Instant::now();
         loop {
+            for rec in &pending {
+                if rec.done() {
+                    rec.required.store(false, Release);
+                }
+            }
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
@@ -1188,10 +1501,23 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
+                let candidate = tail_boost().map(|tail| (tail, target.owner.load(Acquire)));
                 target.waiters.fetch_add(1, AcqRel);
                 let res = target.moved.wait_timeout(inner, std::time::Duration::from_millis(1));
                 target.waiters.fetch_sub(1, Release);
+                let notified = res.as_ref().is_ok_and(|(_, r)| !r.timed_out());
                 drop(res);
+                if !notified {
+                    // A full 5 ms of waiting: one existing +1 donation may go to +2.
+                    if wait_started.elapsed() >= std::time::Duration::from_millis(5)
+                        && let Some((tail, token)) = candidate
+                    {
+                        tail.timed_out(target, token, &WORKER_SLOTS, set_tail_priority_os);
+                    }
+                    if !early_priority() {
+                        target.required.store(true, Release);
+                    }
+                }
             }
         }
     }
@@ -1259,12 +1585,16 @@ thread_local! {
 
 /// A rewrite of a global table under way on this thread (not `Send`: the locks
 /// it takes are the thread's).
-pub(crate) struct Rewriting(std::marker::PhantomData<*const ()>);
+pub(crate) struct Rewriting {
+    _thread: std::marker::PhantomData<*const ()>,
+    /// Excludes new tail (+2) upgrades while the rewrite may hold lanes.
+    _tail: Option<TailWriter>,
+}
 
 impl Rewriting {
     fn begin() -> Self {
         REWRITING.set(true);
-        Rewriting(std::marker::PhantomData)
+        Rewriting { _thread: std::marker::PhantomData, _tail: tail_boost().map(TailBoost::writer) }
     }
 }
 
@@ -2410,5 +2740,122 @@ mod priority_tests {
         });
         assert!(!slot.is_boosted());
         assert_eq!(level.load(Acquire), 0);
+    }
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+
+    fn rec(words: u64, required: bool) -> Arc<Recording> {
+        let r = Arc::new(Recording::new(0));
+        r.handed_words.store(words, Relaxed);
+        r.required.store(required, Release);
+        r
+    }
+
+    #[test]
+    fn required_recording_is_taken_first_and_the_largest_of_them() {
+        let small = rec(100, false);
+        let req_small = rec(200, true);
+        let req_big = rec(900, true);
+        let mut ready: VecDeque<Arc<Recording>> = [small.clone(), req_small.clone(), req_big.clone()].into();
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &req_big));
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &req_small));
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &small));
+        assert!(ready.is_empty());
+    }
+
+    #[test]
+    fn early_large_takes_a_large_recording_behind_small_ones_then_the_front() {
+        // FRONT_TURN is global: start from a known state.
+        FRONT_TURN.store(false, Relaxed);
+        let small1 = rec(100, false);
+        let small2 = rec(120, false);
+        let large = rec(2000, false);
+        let mut ready: VecDeque<Arc<Recording>> = [small1.clone(), small2.clone(), large.clone()].into();
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &large));
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &small1));
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &small2));
+    }
+
+    #[test]
+    fn a_required_front_is_never_passed_over() {
+        FRONT_TURN.store(false, Relaxed);
+        let front = rec(100, true);
+        let large = rec(4000, false);
+        let mut ready: VecDeque<Arc<Recording>> = [front.clone(), large.clone()].into();
+        let picked = pick_ready(&mut ready).unwrap();
+        assert!(Arc::ptr_eq(&picked, &front));
+    }
+}
+
+#[cfg(test)]
+mod tail_tests {
+    use super::*;
+
+    #[test]
+    fn tail_boost_defaults_on_only_in_demand_mode() {
+        for value in [None, Some("1"), Some("on"), Some("garbage")] {
+            assert!(TailBoost::requested(value, PriorityMode::Demand));
+            assert!(!TailBoost::requested(value, PriorityMode::Normal));
+        }
+        for value in [Some("0"), Some("off"), Some("false"), Some("no")] {
+            assert!(!TailBoost::requested(value, PriorityMode::Demand));
+        }
+    }
+
+    #[test]
+    fn tail_boost_raises_the_required_worker_once_and_lowers_it_after_finish() {
+        let tail: &'static TailBoost = Box::leak(Box::new(TailBoost::default()));
+        let slots = [WorkerSlot::new()];
+        let rec = Arc::new(Recording::new(0));
+        rec.required.store(true, Release);
+        let token = pack_owner(0, 1); // epoch 1 (odd: translating)
+        rec.owner.store(token, Release);
+        {
+            let mut ctrl = held(&slots[0].ctrl);
+            ctrl.handle = 0x1234;
+            ctrl.boosted = true;
+            ctrl.tail = None;
+        }
+        slots[0].boosted.store(true, Release);
+        slots[0].epoch.store(1, SeqCst);
+        // A writer excludes new upgrades.
+        {
+            let _writer = tail.writer();
+            assert!(!tail.timed_out(&rec, token, &slots, |_, up| up));
+        }
+        // Not required: no +2.
+        rec.required.store(false, Release);
+        assert!(!tail.timed_out(&rec, token, &slots, |_, up| up));
+        rec.required.store(true, Release);
+        // The first timeout grants +2, a second does not.
+        assert!(tail.timed_out(&rec, token, &slots, |_, up| up));
+        assert_eq!(tail.owner.load(Acquire), token);
+        assert!(tail.writer_needs_highest());
+        assert!(held(&slots[0].ctrl).tail.is_some());
+        assert!(!tail.timed_out(&rec, token, &slots, |_, up| up));
+        // Finish lowers +2 to +1 and releases the permit.
+        let mut lowered = false;
+        tail.finish(
+            &slots[0],
+            token,
+            |_, up| {
+                assert!(!up);
+                lowered = true;
+                true
+            },
+            || false,
+        );
+        assert!(lowered);
+        assert_eq!(tail.owner.load(Acquire), 0);
+        assert!(held(&slots[0].ctrl).tail.is_none());
     }
 }

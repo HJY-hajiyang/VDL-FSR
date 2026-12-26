@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.6.1](https://img.shields.io/badge/release-v0.6.1-orange)](../../releases)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.6.2](https://img.shields.io/badge/release-v0.6.2-orange)](../../releases)
 
 > **VDL-FSR** is an AMD-focused downstream iteration of the VODKA / larp compatibility layer and **one of the VDK iterations**. It is the **first branch to ship native, built-in XeSS multi-frame generation** — the implementation has been jointly submitted to the VDK-RDNA branch author — unlocking **2× / 3× / 4× / 6×** frame generation directly inside the compatibility layer, **not through OptiScaler or external DLL injection**.
 >

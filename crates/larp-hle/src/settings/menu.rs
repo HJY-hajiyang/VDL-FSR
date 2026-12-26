@@ -2188,7 +2188,7 @@ fn show_nr(s: &State) {
         status,
         status_tone,
         keys,
-        version: "0.6.1".to_string(),
+        version: "0.6.2".to_string(),
         scroll: scroll_of(top, NR_ROWS.len()),
     });
 }
@@ -2300,7 +2300,7 @@ fn show_controls(s: &State) {
         status,
         status_tone,
         keys,
-        version: "0.6.1".to_string(),
+        version: "0.6.2".to_string(),
         scroll: scroll_of(top, list.len()),
     });
 }
@@ -2487,7 +2487,7 @@ fn show(s: &mut State) {
         status,
         status_tone,
         keys,
-        version: "0.6.1".to_string(),
+        version: "0.6.2".to_string(),
         scroll: scroll_of(range.start, slots.len()),
     });
 }

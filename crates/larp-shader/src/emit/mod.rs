@@ -133,13 +133,16 @@ pub use sampler::StaticSampler;
 pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};
 pub use lower::{
-    host_is_rdna2, host_is_rdna4, host_is_wine, set_host_rdna2, set_host_rdna4, set_host_wine,
+    host_is_rdna2, host_is_rdna3, host_is_rdna4, host_is_wine, set_host_rdna2, set_host_rdna3, set_host_rdna4,
+    set_host_wine,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, PROMOTED_CBV_BASE, PROMOTED_SRV_BASE,
+    PROMOTED_TABLE_SRV_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SRV_SHIFTS,
+    USER_QUAD_MASK, USER_ZERO, USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot,
+    set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -173,6 +176,40 @@ pub fn loop_limit() -> u32 {
             lower::LOOP_LIMIT
         }
     })
+}
+
+thread_local! {
+    /// Nesting depth of [`with_promote_cbvs_disabled`] on this thread.
+    static PROMOTE_BINDINGS_OFF: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether shader replacements that bind promoted root CBVs/SRVs and `space2`
+/// table views may be used (`LARP_PROMOTE_BINDINGS`, default on; `0`/`off`/
+/// `false` turns it off).
+pub fn promote_bindings_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if PROMOTE_BINDINGS_OFF.with(|c| c.get() > 0) {
+        return false;
+    }
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_PROMOTE_BINDINGS").ok().as_deref().map(str::trim),
+            Some("0") | Some("off") | Some("OFF") | Some("false")
+        )
+    })
+}
+
+/// Runs `f` with [`promote_bindings_enabled`] false on this thread.
+pub fn with_promote_cbvs_disabled<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PROMOTE_BINDINGS_OFF.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    PROMOTE_BINDINGS_OFF.with(|c| c.set(c.get() + 1));
+    let _guard = Guard;
+    f()
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
@@ -239,7 +276,7 @@ pub fn join_edges() -> bool {
 }
 
 /// Use the host's float multiply for the legacy multiply family.
-const FAST_MUL_LEGACY: u32 = 256;
+pub(crate) const FAST_MUL_LEGACY: u32 = 256;
 
 /// Enable LLVM/DXIL fast-math flags (`fast`) on f32 arithmetic and lower
 /// f32/f16 max/min, med3, fract, f32-to-f16, and mad/mac to direct hardware
@@ -252,11 +289,12 @@ pub(crate) const FAST_FP: u32 = 512;
 /// output can read the product (its backward cone), and take the host
 /// multiply elsewhere as programs without a check do.
 ///
-/// Off in 0.6.0p1: taking the host multiply turns the exact legacy product's
-/// `+0` (`0 * -x`) into `-0`, and the cone does not see every use where the
-/// sign of zero is observable (reciprocal/rsqrt, or the value stored for
-/// another pass). On an RX 9070 that left dark soft smears beside wires and
-/// poles in the GI output. `LARP_SHADER_OPT` cannot turn it back on.
+/// On RX 9000 (RDNA 4) hosts it stays on by default, as in VODKA 0.9.2: the
+/// `rsqrt` normalisation guard (`guard_rsqrt_normalizations`) covers the
+/// zero-length-vector case that left dark soft smears beside wires and poles
+/// in the GI output on an RX 9070 in 0.6.0p1. Strict AMD hosts (RDNA 2/3)
+/// leave it out with `FAST_MUL_LEGACY` ([`amd_strict_fp`]); an explicit
+/// `LARP_SHADER_OPT` mask without bit 16384 (`0x3fff`) turns it off too.
 pub(crate) const CLASS_CONE_MUL: u32 = 16384;
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -345,7 +383,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | CLASS_CONE_MUL;
     parsed.map_or(all, |n| n & all)
 }
 
@@ -369,6 +407,16 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn class_cone_mul_is_on_by_default_and_can_be_disabled() {
+    assert_ne!(parse_shader_opt(None) & CLASS_CONE_MUL, 0);
+    assert_ne!(parse_shader_opt(Some("invalid")) & CLASS_CONE_MUL, 0);
+    assert_eq!(parse_shader_opt(Some("0x3fff")) & CLASS_CONE_MUL, 0);
+    assert_eq!(parse_shader_opt(Some("0x4000")), CLASS_CONE_MUL);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
@@ -456,6 +504,33 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Static table-bound constant buffers promoted to native root CBVs
+    /// (`b<b_reg>` in [`ROOT_CBV_SPACE`]): `(b_reg, table_root_slot, table_entry_index)`.
+    pub promoted_cbvs: Vec<(u8, u8, u32)>,
+    /// Static read-only constant-offset table buffer SRVs promoted to native
+    /// root SRVs (`t<t_reg>` in [`ROOT_CBV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, max_bytes)`.
+    pub promoted_srvs: Vec<(u8, u8, u32, u32)>,
+    /// Static read-only table SRVs promoted to root descriptor tables
+    /// (`t<t_reg>` in [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where
+    /// `dxil_shape` is `1,2,4,5,6,7,9,10,11` with bit `0x80` set for
+    /// unsigned-integer typed views.
+    pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
+    /// How many of [`Self::promoted_table_srvs`], counted from its end, share
+    /// one root descriptor table (a bundle); 0 when each has its own.
+    pub promoted_bundle: u8,
+    /// Sampler tables bound as root descriptor tables
+    /// (`s<s_reg>..` in [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(first_s_reg, table_root_slot, first_entry, count)`.
+    pub promoted_samplers: Vec<(u8, u8, u32, u8)>,
+    /// Static table UAVs promoted to a root descriptor table
+    /// (`u<u_reg>` in [`PROMOTED_TABLE_SRV_SPACE`]):
+    /// `(u_reg, table_root_slot, table_entry_index, dxil_shape)`.
+    pub promoted_table_uavs: Vec<(u8, u8, u32, u8)>,
+    /// Number of planned raw table SRVs ahead of any promoted raw table UAVs
+    /// in [`USER_PROMOTED_SRV_SHIFTS`].
+    pub raw_uav_shift_base: u8,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -577,6 +652,13 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
     })
 }
 
@@ -628,7 +710,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            return match with_discard_helpers(by_hash::hash(c), || translate_structured(c, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -687,6 +769,54 @@ enum KillsGoOn {
 /// The words for every program and for none, as `LARP_KILLS_GO_ON` takes them (case aside).
 const KILLS_GO_ON_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const KILLS_GO_ON_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+
+/// `LARP_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
+/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
+/// Unset: only [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3 (#1832).
+/// `0`/`off`: none. `all`: every one. Otherwise a list of program hashes.
+fn with_discard_helpers<R>(hash: u64, run: impl FnOnce() -> R) -> R {
+    let setting = std::env::var("LARP_HELPER_AT_ENTRY").ok();
+    lower::with_kills_going_on(|| {
+        if helper_at_entry_reads(setting.as_deref(), hash) {
+            lower::with_helper_at_entry(run)
+        } else {
+            run()
+        }
+    })
+}
+
+fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
+    helper_at_entry_reads_for(value, hash, lower::host_is_rdna3(), lower::host_is_wine())
+}
+
+/// [`helper_at_entry_reads`] on a host (`rdna3`: an RX 7000 card; `wine`: the layer runs under
+/// Wine) and the setting's value as read.
+fn helper_at_entry_reads_for(value: Option<&str>, hash: u64, rdna3: bool, wine: bool) -> bool {
+    let Some(value) = value.map(str::trim) else {
+        return rdna3 && !wine && RDNA_DISCARD_PROGRAMS.contains(&hash);
+    };
+    let value = value.to_ascii_lowercase();
+    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
+        return false;
+    }
+    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
+        return true;
+    }
+    value.split(',').any(|h| {
+        let h = h.trim();
+        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
+    })
+}
+
+// VGLALALA, vodka-rdna #63 (v1.3.3, retained in v1.4.0). Keep this
+// diagnostic opt-in until the driver and foliage comparisons are complete.
+const RDNA_DISCARD_PROGRAMS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
 
 /// [`KillsGoOn`] of a `LARP_KILLS_GO_ON` value, and the entries of a list that are no program
 /// hash and no word for every program, as written (for the log, [`kills_go_on_unread`]).
@@ -838,6 +968,13 @@ fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {
 /// The RDNA 2 graphics of APUs (Van Gogh, Rembrandt, Raphael, Mendocino) are not counted.
 pub fn rdna2_device(device: u32) -> bool {
     device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)
+}
+
+/// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 3 card (RX 7000,
+/// discrete): the Navi 31-33 ids reported for the cards these forms were measured on. The
+/// RX 7600M XT (`0x73F0`, Navi 33) sits inside the older Navi 23 range.
+pub fn rdna3_device(device: u32) -> bool {
+    matches!(device, 0x744C | 0x747E | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F)
 }
 
 /// Whether the PCI device id `device` of an AMD (`0x1002`) adapter is an RDNA 4 card (RX 9000,
@@ -1654,6 +1791,13 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
     };
     Ok((shader, wave_size))
 }
@@ -1805,7 +1949,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 mod kills_go_on_tests {
     use super::{
         AMD_UNSAFE_KILLS_GO_ON, KillsGoOn, by_host_key, by_host_takes, kills_go_on_default_for,
-        kills_go_on_key_of, kills_go_on_takes, rdna2_device, read_kills_go_on,
+        kills_go_on_key_of, kills_go_on_takes, rdna2_device, rdna3_device, read_kills_go_on,
     };
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
@@ -1999,5 +2143,41 @@ mod kills_go_on_tests {
         assert_eq!(read_amd_fast_fp(Some("0")), Some(false));
         assert_eq!(read_amd_fast_fp(Some("yes")), None);
         assert_eq!(read_amd_fast_fp(None), None);
+    }
+
+    /// RX 7000 cards by their device ids, and the cards beside them that are not.
+    #[test]
+    fn rdna3_cards_are_told_by_device_id() {
+        for rdna3 in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
+            assert!(rdna3_device(rdna3), "{rdna3:#06x}");
+        }
+        // RX 6800 XT (RDNA 2), RX 9070 XT / 9060 XT (RDNA 4), RX 5700 XT (RDNA 1), Raphael.
+        for other in [0x73BF, 0x73FF, 0x7550, 0x7590, 0x731F, 0x164E, 0x744B] {
+            assert!(!rdna3_device(other), "{other:#06x}");
+        }
+    }
+
+    /// `LARP_HELPER_AT_ENTRY` unset asks `isHelperLane` once at the entry for the programs
+    /// [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3 only; `0` turns it off, `all` asks for every
+    /// program and a list for the ones it names.
+    #[test]
+    fn helper_at_entry_reads_unset_as_the_rdna_programs() {
+        const LISTED: u64 = 0x59b1_ba49_4f18_c894;
+        for rdna3 in [false, true] {
+            for wine in [false, true] {
+                for &hash in &super::RDNA_DISCARD_PROGRAMS {
+                    assert_eq!(
+                        super::helper_at_entry_reads_for(None, hash, rdna3, wine),
+                        rdna3 && !wine,
+                        "{hash:016x} rdna3={rdna3} wine={wine}"
+                    );
+                }
+                assert!(!super::helper_at_entry_reads_for(None, 0x1234, rdna3, wine));
+            }
+        }
+        assert!(!super::helper_at_entry_reads_for(Some("0"), LISTED, true, false));
+        assert!(super::helper_at_entry_reads_for(Some("all"), 0x1234, false, true));
+        assert!(super::helper_at_entry_reads_for(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234, false, true));
+        assert!(super::helper_at_entry_reads_for(Some("59b1ba494f18c894"), LISTED, false, true));
     }
 }

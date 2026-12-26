@@ -21,6 +21,15 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where promoted table SRVs/UAVs are bound: `t<t_reg>` / `u<u_reg>` in this space.
+pub const PROMOTED_TABLE_SRV_SPACE: u32 = 2;
+/// First shader register (`b<PROMOTED_CBV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static table-bound constant buffers promoted to native root CBVs.
+pub const PROMOTED_CBV_BASE: u8 = 128;
+/// First shader register (`t<PROMOTED_SRV_BASE>` in [`ROOT_CBV_SPACE`]) used
+/// for static read-only constant-offset table buffer SRVs promoted to native
+/// root SRVs.
+pub const PROMOTED_SRV_BASE: u8 = 128;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -267,6 +276,11 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right. Ported from LarpCity #2811.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host sets: packed 2-bit
+/// alignment biases (`(offset & 15) >> 2`) for promoted raw SRVs. Root fields
+/// grow from bit 0 (indexed by `t_reg - PROMOTED_SRV_BASE`), table fields from
+/// bit 30 (indexed by `15 - t_reg`).
+pub const USER_PROMOTED_SRV_SHIFTS: u32 = 0x10b;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -881,6 +895,15 @@ impl Shader {
         self.op(block, "discard", Attr::NoUnwind, self.t.void, 82, &[kill]);
     }
 
+    fn should_place_shared(&self) -> bool {
+        self.threads.is_some()
+            && self.mesh.is_none()
+            && super::host_is_amd()
+            && super::lower::place_values()
+            // Otherwise sibling masks can move to the same block and merge there.
+            && !super::by_hash::local_lane_masks()
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -901,6 +924,7 @@ impl Shader {
         self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
+            self.m.set_place_shared(self.should_place_shared());
             self.m.optimise(passes);
             if (self.threads.is_some() || self.pixel)
                 && self.mesh.is_none()

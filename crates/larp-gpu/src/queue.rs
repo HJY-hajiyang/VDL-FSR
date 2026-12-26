@@ -1108,6 +1108,8 @@ extern "system" fn present(
     larp_tracy::title_thread_name("title: presents");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // Consume even on a skipped frame. No later present may inherit this flip.
+    let gate = crate::frame::take_gate();
     crate::submitahead::drain(crate::submitahead::Drain::Present);
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1204,7 +1206,7 @@ extern "system" fn present(
                 })
                 .collect();
             let reflex = crate::reflex::present_begin();
-            let shown = host.present(&texture, &over, frame);
+            let shown = host.present(&texture, &over, frame, gate);
             crate::reflex::present_end(reflex);
             #[cfg(feature = "diagnostics")]
             blinks(frame, resource, shown);

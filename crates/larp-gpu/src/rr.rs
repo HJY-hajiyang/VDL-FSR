@@ -18,7 +18,7 @@ use crate::host::HostList;
 
 pub const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
 
-const FFX_HDR: u32 = 1 << 0;
+pub(crate) const FFX_HDR: u32 = 1 << 0;
 const FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
 
@@ -291,6 +291,7 @@ pub(crate) fn typeless(format: u32) -> bool {
 pub(crate) struct View {
     pub world_to_view: [[f32; 4]; 4],
     pub view_to_world: [[f32; 4]; 4],
+    pub projection: [[f32; 4]; 4],
     pub position: [f32; 3],
     pub scale: [f32; 2],
 }
@@ -323,7 +324,7 @@ impl View {
             world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        Some(View { world_to_view, view_to_world: inverse, projection: block(16), position, scale })
     }
 }
 
@@ -469,7 +470,7 @@ pub(crate) fn gather(
     flags: u32,
     color: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
-    if !ready() {
+    if !ready() && !crate::rayregen::asked() {
         return None;
     }
     let map = match map() {

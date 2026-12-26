@@ -385,6 +385,14 @@ pub(super) fn build(
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
+    if !launch.rt_ultra.is_empty()
+        && !matches!(
+            launch.rt_ultra.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    {
+        child.env("LARP_RT_ULTRA", &launch.rt_ultra);
+    }
     // DualSense: left unset when on, so they turn on only while a PlayStation
     // pad is connected (`1` would force the PS5 rumble curve on Xbox pads too).
     if !launch.ds_triggers {

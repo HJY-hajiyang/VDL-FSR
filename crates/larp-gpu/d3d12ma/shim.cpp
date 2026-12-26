@@ -130,6 +130,8 @@ struct Heaps {
     UINT64 block;
     // Each pool's heap size, by pool.
     UINT64 sizes[5];
+    // Serializes the trims of empty pool heaps.
+    std::mutex trim;
     // The bytes of pieces taken in each heap of the pools, by heap.
     // (LarpCity PR #5691.)
     std::mutex lock;
@@ -576,4 +578,61 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// The bytes of the pools' empty heaps together: how many there are, which the pools keep as heaps
+// empty and fill (no pass over the heaps), by the heaps' one size.
+extern "C" UINT64 larp_d3d12ma_empty_bytes(Heaps* heaps) {
+    UINT64 empty = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (heaps->pools[i]) empty += heaps->pools[i]->GetEmptyBlockCount() * heaps->sizes[i];
+    }
+    return empty;
+}
+
+// The pool holding the heap that has been empty the longest, and when it emptied (`GetTickCount64`,
+// ms); null with no empty heap. A pass over the heaps.
+static D3D12MA::Pool* oldest_empty(Heaps* heaps, UINT64* since, int* pool_of = nullptr) {
+    D3D12MA::Pool* oldest = nullptr;
+    *since = UINT64_MAX;
+    for (int i = 0; i < 5; ++i) {
+        if (!heaps->pools[i]) continue;
+        UINT64 at = 0;
+        if (heaps->pools[i]->GetOldestEmptySince(&at) && at < *since) {
+            oldest = heaps->pools[i];
+            *since = at;
+            if (pool_of) *pool_of = i;
+        }
+    }
+    return oldest;
+}
+
+// How long, in ms, the heap that has been empty the longest has been empty, whichever pool holds
+// it; 0 with none. A pass over the heaps: for a line, not a frame.
+extern "C" UINT64 larp_d3d12ma_oldest_empty_ms(Heaps* heaps) {
+    UINT64 since = 0;
+    return oldest_empty(heaps, &since) ? GetTickCount64() - since : 0;
+}
+
+// Gives empty heaps back to the driver until the pools together hold `max_bytes` of them or fewer,
+// the heap that has been empty the longest first, whichever pool holds it. A pool gives no heap
+// back when it empties: a heap given back the moment it emptied had a late read of the title's land
+// in its range, so the heaps emptied last are the ones kept.
+extern "C" UINT64 larp_d3d12ma_keep_empty(Heaps* heaps, UINT64 max_bytes, UINT64 idle_ms) {
+    std::lock_guard<std::mutex> g(heaps->trim);
+    UINT64 empty = larp_d3d12ma_empty_bytes(heaps);
+    UINT64 released = 0;
+    for (;;) {
+        UINT64 since = 0;
+        int pool = -1;
+        D3D12MA::Pool* oldest = oldest_empty(heaps, &since, &pool);
+        if (oldest == nullptr) break;
+        const bool idle = idle_ms != UINT64_MAX && GetTickCount64() - since >= idle_ms;
+        if (empty <= max_bytes && !idle) break;
+        if (!oldest->ReleaseOldestEmptyBlock()) break;
+        const UINT64 bytes = heaps->sizes[pool];
+        empty -= (std::min)(empty, bytes);
+        released += bytes;
+    }
+    return released;
 }

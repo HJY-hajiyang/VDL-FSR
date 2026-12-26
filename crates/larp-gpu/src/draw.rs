@@ -25,6 +25,8 @@ use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod water;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -2391,6 +2393,18 @@ pub(crate) fn dispatched() -> u64 {
     DRAW_COUNTERS.iter().map(|s| s.dispatched.load(Ordering::Relaxed)).sum()
 }
 
+/// The bound view heap, its host heap and its key, for promoted table views.
+fn promoted_heap(
+    heaps0: usize,
+) -> Option<(&'static crate::descriptor::Heap, &'static crate::descriptor::host::HostHeap, usize)> {
+    if heaps0 == 0 {
+        return None;
+    }
+    let heap: &'static crate::descriptor::Heap = crate::descriptor::heap(heaps0 as This);
+    let host = heap.host()?;
+    Some((heap, host, std::ptr::from_ref(heap) as usize))
+}
+
 /// The host address of a root constant buffer view: its buffer's host
 /// copy, or for a constant buffer not 256-byte aligned there (the console
 /// needs 16) a copy in upload memory.
@@ -3972,6 +3986,20 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
+            // Promoted bindings of a replacement (`shader_replace`): root
+            // CBVs/SRVs, and the `space2` table views, resolved from the title's
+            // descriptor tables; raw alignment biases go into user data.
+            let mut promoted_srv_shifts = 0u32;
+            if !stage.promoted_cbvs.is_empty()
+                || !stage.promoted_srvs.is_empty()
+                || !stage.promoted_table_srvs.is_empty()
+                || !stage.promoted_table_uavs.is_empty()
+            {
+                if !self.bind_promoted(list, compute, stage, &mut promoted_srv_shifts) {
+                    self.scratch.made = made;
+                    return false;
+                }
+            }
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
@@ -4003,6 +4031,10 @@ impl State {
                     None => &mut stack_values[..dwords],
                 };
                 for u in &t.host.user_data {
+                    if u.root == RootType::Other(larp_shader::emit::USER_PROMOTED_SRV_SHIFTS) {
+                        values[u.index as usize] = promoted_srv_shifts;
+                        continue;
+                    }
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
@@ -4320,6 +4352,360 @@ impl State {
                 None
             }
         }
+    }
+
+    /// Binds a stage's promoted bindings (`shader_replace`): root CBVs and
+    /// SRVs from the title's descriptor tables, and the `space2` table views.
+    /// `shifts` collects the packed raw alignment biases for
+    /// `USER_PROMOTED_SRV_SHIFTS`. False if the draw must be dropped.
+    fn bind_promoted(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        stage: &crate::pipeline::host::Stage,
+        shifts: &mut u32,
+    ) -> bool {
+        for &(table_slot, entry, param) in &stage.promoted_cbvs {
+            let gpu = self.promoted_cbv(list, compute, table_slot, entry);
+            // SAFETY: an open list; the GPU VA is in live memory (or the zeros buffer).
+            unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+        }
+        for &(srv_idx, table_slot, entry, max_bytes, param) in &stage.promoted_srvs {
+            let (gpu, bias) = self.promoted_srv(list, compute, table_slot, entry, max_bytes);
+            *shifts |= ((bias >> 2) & 3) << (2 * u32::from(srv_idx));
+            // SAFETY: an open list; `gpu` is 16-byte aligned in live memory.
+            unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+        }
+        if !stage.promoted_table_srvs.is_empty() {
+            let Some((_heap, host, heap_key)) = promoted_heap(self.heaps[0]) else {
+                once!("draw: dropped, a stage binds promoted table SRVs without a bound view heap");
+                return false;
+            };
+            let first_reg = stage.promoted_table_srvs.iter().map(|e| e.0).min().unwrap_or(0);
+            let last_reg = stage.promoted_table_srvs.iter().map(|e| e.0).max().unwrap_or(0);
+            let count = u32::from(last_reg - first_reg) + 1;
+            let Some(first_slot) = host.dynamic(count) else {
+                once!("draw: dropped, no free dynamic descriptor slots for promoted table SRVs");
+                return false;
+            };
+            self.dynamic.push((heap_key, first_slot, count));
+            let mut param = 0u32;
+            for &(t_reg, shift_idx, table_slot, entry, shape, p) in &stage.promoted_table_srvs {
+                param = p;
+                let slot = first_slot + u32::from(t_reg - first_reg);
+                let bias = self.promoted_table_srv_slot(list, compute, host, slot, table_slot, entry, shape);
+                if shift_idx != 0xFF {
+                    *shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
+                }
+            }
+            let handle = host.gpu_handle(first_slot);
+            // SAFETY: an open list; `count` consecutive slots of the bound view heap.
+            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+        }
+        if !stage.promoted_table_uavs.is_empty() {
+            let Some((_heap, host, heap_key)) = promoted_heap(self.heaps[0]) else {
+                once!("draw: dropped, a stage binds promoted table UAVs without a bound view heap");
+                return false;
+            };
+            let first_reg = stage.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
+            let last_reg = stage.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
+            let count = u32::from(last_reg - first_reg) + 1;
+            let Some(first_slot) = host.dynamic(count) else {
+                once!("draw: dropped, no free dynamic descriptor slots for promoted table UAVs");
+                return false;
+            };
+            self.dynamic.push((heap_key, first_slot, count));
+            let mut param = 0u32;
+            for &(u_reg, shift_idx, table_slot, entry, shape, p) in &stage.promoted_table_uavs {
+                param = p;
+                let slot = first_slot + u32::from(u_reg - first_reg);
+                let bias = self.promoted_table_uav_slot(list, compute, host, slot, table_slot, entry, shape);
+                if shift_idx != 0xFF {
+                    *shifts |= ((bias >> 2) & 3) << (2 * u32::from(shift_idx));
+                }
+            }
+            let handle = host.gpu_handle(first_slot);
+            // SAFETY: an open list; `count` consecutive slots of the bound view heap.
+            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+        }
+        true
+    }
+
+    /// Resolves a promoted root CBV `(table_slot, entry)` to a GPU VA.
+    fn promoted_cbv(&mut self, list: &HostList, compute: bool, table_slot: u8, entry: u32) -> u64 {
+        let zeros = crate::shadow::zeros().unwrap_or(0);
+        let table = match self.roots_ref(compute).get(usize::from(table_slot)) {
+            Some(&Root::Table(t)) => t,
+            _ => {
+                once!(table_slot, entry, "promoted CBV: table root not set, binding zeros");
+                return zeros;
+            }
+        };
+        let handle = table.wrapping_add(u64::from(entry) * 32);
+        if self.heap_of(handle).is_none() {
+            once!(table_slot, entry, "promoted CBV: table entry outside the bound heap, binding zeros");
+            return zeros;
+        }
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+            once!(table_slot, entry, "promoted CBV: table entry is not a constant buffer view, binding zeros");
+            return zeros;
+        };
+        if address == 0 || size == 0 {
+            return zeros;
+        }
+        if size > 65536 {
+            once!(address, size, "promoted constant buffer exceeds the 64 KiB root CBV limit");
+        }
+        let size = size.min(65536);
+        root_view(list, &mut self.memo, address, u64::from(size)).unwrap_or(zeros)
+    }
+
+    /// Resolves a promoted root SRV `(table_slot, entry, max_bytes)` to a
+    /// 16-byte-aligned GPU VA and its byte bias (`0, 4, 8 or 12`).
+    fn promoted_srv(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        table_slot: u8,
+        entry: u32,
+        max_bytes: u32,
+    ) -> (u64, u32) {
+        let zeros = || (crate::shadow::zeros().unwrap_or(0), 0u32);
+        let table = match self.roots_ref(compute).get(usize::from(table_slot)) {
+            Some(&Root::Table(t)) => t,
+            _ => {
+                once!(table_slot, entry, "promoted SRV: table root not set, binding zeros");
+                return zeros();
+            }
+        };
+        let handle = table.wrapping_add(u64::from(entry) * 32);
+        if self.heap_of(handle).is_none() {
+            once!(table_slot, entry, "promoted SRV: table entry outside the bound heap, binding zeros");
+            return zeros();
+        }
+        let Some(view) = crate::descriptor::view(handle) else {
+            once!(table_slot, entry, "promoted SRV: table entry holds no view, binding zeros");
+            return zeros();
+        };
+        let (address, len) = match &view {
+            View::Constant(address, size) => (*address, u64::from(*size)),
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some(range) => range,
+                None => {
+                    once!(table_slot, entry, "promoted SRV: table entry is not a buffer view, binding zeros");
+                    return zeros();
+                }
+            },
+        };
+        if address == 0 || len == 0 || address % 4 != 0 || crate::shadow::in_null_page(address) {
+            return zeros();
+        }
+        let need = u64::from(max_bytes.max(16));
+        if self.in_upload_block(address)
+            && let Some((offset, gpu)) = self.upload_view(list, address)
+        {
+            let bias = (offset & 15) as u32;
+            if offset >= u64::from(bias) && gpu >= u64::from(bias) {
+                return (gpu - u64::from(bias), bias);
+            }
+        }
+        let Some(shadow) = self.memo.find_ref(address, 1, Asker::RootSrv).cloned() else {
+            once!(address = format_args!("{address:#x}"), "promoted SRV: no host copy, binding zeros");
+            return zeros();
+        };
+        let left = shadow.left(address);
+        refresh_root_srv(list, &shadow, address, 0, left);
+        let gpu = shadow.gpu(address);
+        let offset = shadow.offset(address);
+        let bias = (offset & 15) as u32;
+        if left >= need && offset >= u64::from(bias) && gpu >= u64::from(bias) {
+            return (gpu - u64::from(bias), bias);
+        }
+        // Pad short buffers with zeros so reads up to `max_bytes` stay in bounds.
+        if let Some((sg, to)) = list.scratch(need) {
+            let copy_len = left.min(need) as usize;
+            // SAFETY: `to` is mapped for `need` bytes; `copy_len <= need`.
+            unsafe { std::ptr::write_bytes(to.add(copy_len), 0, need as usize - copy_len) };
+            list.defer_fill(to, address as *const u8, copy_len, crate::host::StepFrom::FillTable);
+            return (sg, 0);
+        }
+        (gpu.saturating_sub(u64::from(bias)), bias)
+    }
+
+    /// Makes dynamic slot `slot` show the table SRV at `(table_slot, entry)`
+    /// as `encoded_shape`; returns the byte bias of a raw view (0 otherwise).
+    #[allow(clippy::too_many_arguments)]
+    fn promoted_table_srv_slot(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        host: &crate::descriptor::host::HostHeap,
+        slot: u32,
+        table_slot: u8,
+        entry: u32,
+        encoded_shape: u8,
+    ) -> u32 {
+        let table = match self.roots_ref(compute).get(usize::from(table_slot)) {
+            Some(&Root::Table(t)) => t,
+            _ => {
+                host.null_srv_of_shape(slot, encoded_shape);
+                return 0;
+            }
+        };
+        let handle = table.wrapping_add(u64::from(entry) * 32);
+        let Some(view) = self
+            .heap_of(handle)
+            .is_some()
+            .then(|| crate::descriptor::view(handle))
+            .flatten()
+        else {
+            host.null_srv_of_shape(slot, encoded_shape);
+            return 0;
+        };
+        let shape = encoded_shape & 0x7F;
+        if shape == 11 {
+            let range = match &view {
+                View::Constant(address, size) => Some((*address, u64::from(*size))),
+                _ => crate::descriptor::host::buffer_range(&view),
+            };
+            if let Some((address, len)) = range
+                && let Some(bias) = self.promoted_raw_slot(list, host, slot, address, len)
+            {
+                return bias;
+            }
+            host.null_srv_of_shape(slot, encoded_shape);
+            return 0;
+        }
+        let (buffer, uav_only) = match &view {
+            View::Constant(..) => (false, false),
+            View::Shader(r, desc) => (
+                crate::resource::buffer_bytes(*r as This).is_some() || desc.is_some_and(|d| d[1] == 1),
+                false,
+            ),
+            View::Placed(unordered, resource, _) => (*unordered || resource[0] == 1, *unordered),
+            _ => (false, true),
+        };
+        let matches = !uav_only && if shape == 10 { buffer } else { !buffer };
+        if !matches {
+            host.null_srv_of_shape(slot, encoded_shape);
+            return 0;
+        }
+        if let Some(resource) = host.make_held(slot, &view) {
+            self.held.push(HeldResource(resource));
+        }
+        let _ = readable(list, ResourceType::Srv, &view, None);
+        0
+    }
+
+    /// Makes dynamic slot `slot` show the table UAV at `(table_slot, entry)`
+    /// as `encoded_shape`.
+    #[allow(clippy::too_many_arguments)]
+    fn promoted_table_uav_slot(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        host: &crate::descriptor::host::HostHeap,
+        slot: u32,
+        table_slot: u8,
+        entry: u32,
+        encoded_shape: u8,
+    ) -> u32 {
+        let table = match self.roots_ref(compute).get(usize::from(table_slot)) {
+            Some(&Root::Table(t)) => t,
+            _ => {
+                host.null_uav_of_shape(slot, encoded_shape);
+                return 0;
+            }
+        };
+        let handle = table.wrapping_add(u64::from(entry) * 32);
+        let Some(view) = self
+            .heap_of(handle)
+            .is_some()
+            .then(|| crate::descriptor::view(handle))
+            .flatten()
+        else {
+            host.null_uav_of_shape(slot, encoded_shape);
+            return 0;
+        };
+        let shape = encoded_shape & 0x3F;
+        if shape == 11 {
+            host.null_uav_of_shape(slot, encoded_shape);
+            return 0;
+        }
+        let buffer = match &view {
+            View::Unordered(r, _, desc) => {
+                crate::resource::buffer_bytes(*r as This).is_some() || desc.is_some_and(|d| d[1] == 1)
+            }
+            View::Placed(true, resource, _) => resource[0] == 1,
+            _ => {
+                host.null_uav_of_shape(slot, encoded_shape);
+                return 0;
+            }
+        };
+        if (shape == 10) != buffer {
+            host.null_uav_of_shape(slot, encoded_shape);
+            return 0;
+        }
+        if let Some(resource) = host.make_held(slot, &view) {
+            self.held.push(HeldResource(resource));
+        }
+        let _ = readable(list, ResourceType::Uav, &view, None);
+        0
+    }
+
+    /// Makes dynamic slot `slot` a raw buffer SRV over the host copy of the
+    /// bytes at `address`; returns the 16-byte alignment bias.
+    fn promoted_raw_slot(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        slot: u32,
+        address: u64,
+        len: u64,
+    ) -> Option<u32> {
+        if address == 0 || len < 4 || address % 4 != 0 || crate::shadow::in_null_page(address) {
+            return None;
+        }
+        if self.in_upload_block(address)
+            && let Some((buffer, offset, left)) = self.upload_raw_buffer(list, address)
+        {
+            let bias = (offset & 15) as u32;
+            let avail = len.min(left);
+            if avail >= 4 && offset >= u64::from(bias) {
+                host.raw_at(slot, &buffer, offset - u64::from(bias), avail + u64::from(bias));
+                return Some(bias);
+            }
+        }
+        let shadow = crate::shadow::find(address, len)?;
+        let refresh_len = len.min(shadow.left(address));
+        if refresh_len < 4 {
+            return None;
+        }
+        shadow.refresh(list, address, refresh_len, Ask::sized(Who::TableSrv, refresh_len));
+        let offset = shadow.offset(address);
+        let bias = (offset & 15) as u32;
+        if offset < u64::from(bias) {
+            return None;
+        }
+        host.raw_at(slot, &shadow.buffer, offset - u64::from(bias), refresh_len + u64::from(bias));
+        Some(bias)
+    }
+
+    /// For a root/table view at `address` inside a block the list handed out:
+    /// the upload buffer, its offset and the bytes left in the block.
+    fn upload_raw_buffer(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64)> {
+        let block = self
+            .upload_blocks
+            .iter_mut()
+            .find(|b| b.start <= address && address - b.start < b.len)?;
+        if block.copy.is_none() {
+            let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
+            list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
+            block.copy = Some((buffer.to_owned(), offset, gpu));
+        }
+        let (buffer, offset, _) = block.copy.as_ref()?;
+        let into = address - block.start;
+        Some((buffer.clone(), offset + into, block.len - into))
     }
 
     /// For a shader that reads buffers through descriptors from tables or
@@ -4839,6 +5225,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.rayregen_water(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4888,6 +5275,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
+        self.rayregen_reflection(list, p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5789,7 +6177,7 @@ impl State {
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() {
+        if !crate::rr::ready() && !crate::rayregen::asked() {
             return;
         }
         if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
@@ -5804,6 +6192,294 @@ impl State {
             crate::rr::note_hit_distance(resource);
         }
     }
+
+    /// The host texture behind the SRV/UAV at `(table slot, dword)`, its title
+    /// resource and the view format the title's descriptor names, if any.
+    fn host_view_at(&self, compute: bool, slot: u8, dword: u32) -> Option<(ID3D12Resource, usize, Option<u32>)> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(slot))? else {
+            return None;
+        };
+        let handle = table + u64::from(dword) * 4;
+        let view = crate::descriptor::view(handle)?;
+        let (r, format) = match view {
+            View::Shader(r, desc) => (r, desc.map(|d| d[0])),
+            View::Unordered(r, _, desc) => (r, desc.map(|d| d[0])),
+            _ => return None,
+        };
+        let texture = crate::resource::host_resource(r as This).cloned()?;
+        Some((texture, r, format))
+    }
+
+    /// Before the title's water reflection temporal resolve (`9a33a94e28209a2f`),
+    /// denoise the traced water reflection radiance (`t1[104]`) and write the
+    /// denoised result back into it (`LARP_RAYREGEN_WRITE` / F12 toggles).
+    fn rayregen_water(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rayregen::real::active() {
+            return;
+        }
+        let Some(stage) = p.stages.first() else { return };
+        if stage.shader.hash != "9a33a94e28209a2f" {
+            return;
+        }
+        let Some((traced, traced_title, _)) = self.host_view_at(true, 1, 104) else { return };
+        let Some((render, vectors_addr, jitter, _scale)) = crate::rayregen::upscaler_state() else { return };
+        let Some(vectors) = crate::resource::host_resource(vectors_addr as This).cloned() else { return };
+        let Some(depth_addr) = crate::rayregen::upscaler_depth_addr() else { return };
+        let Some(depth) = crate::resource::host_resource(depth_addr as This).cloned() else { return };
+        let Some(view) = crate::rr::view() else { return };
+        let skip = |why: &str| {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(why, "Ray Regeneration (custom): water denoiser skipped this dispatch");
+            }
+        };
+        // SAFETY: live host textures.
+        let desc = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+        let d = desc(&traced);
+        let traced_ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.Width == u64::from(render[0])
+            && d.Height == render[1]
+            && d.DepthOrArraySize == 1
+            && d.MipLevels == 1
+            && d.SampleDesc.Count == 1
+            && d.Format.0 as u32 == 26
+            && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+        if !traced_ok {
+            skip("water traced radiance is not a render-sized writable R11G11B10 texture");
+            return;
+        }
+        let depth_format = {
+            let d = desc(&depth);
+            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width >= u64::from(render[0])
+                && d.Height >= render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1;
+            let host = d.Format.0 as u32;
+            let canonical = match host {
+                19..=22 => 21,
+                39..=41 => 41,
+                53 | 54 => 54,
+                _ => 0,
+            };
+            (ok && canonical != 0).then_some(canonical)
+        };
+        let Some(depth_format) = depth_format else {
+            skip("water depth texture has an unexpected format or size");
+            return;
+        };
+        let vectors_format = {
+            let d = desc(&vectors);
+            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width >= u64::from(render[0])
+                && d.Height >= render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1;
+            if ok {
+                match d.Format.0 as u32 {
+                    33 | 34 => Some(34),
+                    15 | 16 => Some(16),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        let Some(vectors_format) = vectors_format else {
+            skip("water motion vector texture has an unexpected format or size");
+            return;
+        };
+        let input = crate::rayregen::real::FrameInput {
+            render,
+            radiance: &traced,
+            radiance_title: traced_title,
+            radiance_alt: None,
+            radiance_out: &traced,
+            radiance_out_title: traced_title,
+            depth: &depth,
+            depth_format,
+            vectors: &vectors,
+            vectors_format,
+            guides: None,
+            view,
+            jitter,
+            water: true,
+        };
+        list.keep(&traced);
+        list.keep(&depth);
+        list.keep(&vectors);
+        let _ = crate::rayregen::real::record_frame(list, &input);
+        // Our passes leave their own heap, root signature and pipeline; the title's
+        // bind that follows sets its own again.
+        self.after_foreign(list);
+    }
+
+    /// After the title's spatial filter (`ac0a990d1e4100f9`, the last pass
+    /// writing the filtered reflection radiance before `TemporalResolve2` reads it), run
+    /// our reflection denoiser on the title's raw reflection radiance and write
+    /// the denoised result over the filtered radiance.
+    fn rayregen_reflection(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rayregen::real::active() {
+            return;
+        }
+        let Some(stage) = p.stages.first() else { return };
+        let hash = stage.shader.hash.as_str();
+        if hash == "63381c3250b287fa" {
+            // Remember the second reflection radiance input (t1[120]) for the spatial filter.
+            if let Some((_tex, r, fmt)) = self.host_view_at(true, 1, 120) {
+                crate::rayregen::note_reflection_alt(r, fmt);
+            }
+            return;
+        }
+        if hash != "ac0a990d1e4100f9" {
+            return;
+        }
+        let Some((radiance, radiance_title, _)) = self.host_view_at(true, 1, 72) else { return };
+        let Some((radiance_out, radiance_out_title, _)) = self.host_view_at(true, 1, 80) else { return };
+        let Some((depth, _depth_title, depth_view)) = self.host_view_at(true, 0, 752) else { return };
+        let Some((render, vectors_addr, jitter, _scale)) = crate::rayregen::upscaler_state() else { return };
+        let Some(vectors) = crate::resource::host_resource(vectors_addr as This).cloned() else { return };
+        let alt = crate::rayregen::reflection_alt()
+            .and_then(|(r, _fmt)| crate::resource::host_resource(r as This).map(|t| (t.clone(), r)))
+            .filter(|(t, _)| {
+                // SAFETY: live host texture.
+                let d = unsafe { t.GetDesc() };
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Width == u64::from(render[0])
+                    && d.Height == render[1]
+                    && d.DepthOrArraySize == 1
+                    && d.MipLevels == 1
+                    && d.SampleDesc.Count == 1
+                    && d.Format.0 as u32 == 26
+            });
+        let skip = |why: &str| {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(why, "Ray Regeneration (custom): real-frame denoiser skipped this dispatch");
+            }
+        };
+        // SAFETY: live host textures.
+        let desc = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+        let radiance_ok = |t: &ID3D12Resource, write: bool| {
+            let d = desc(t);
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width == u64::from(render[0])
+                && d.Height == render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1
+                && d.Format.0 as u32 == 26
+                && if write {
+                    d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                } else {
+                    !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+                }
+        };
+        if !radiance_ok(&radiance, false) || !radiance_ok(&radiance_out, true) {
+            skip("reflection radiance is not a render-sized R11G11B10 texture");
+            return;
+        }
+        let depth_format = {
+            let d = desc(&depth);
+            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width >= u64::from(render[0])
+                && d.Height >= render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1;
+            let host = d.Format.0 as u32;
+            let canonical = match host {
+                19..=22 => 21,
+                39..=41 => 41,
+                53 | 54 => 54,
+                _ => 0,
+            };
+            let allowed = |f: u32| matches!((host, f), (19..=22, 21) | (39..=41, 41) | (53 | 54, 54));
+            (ok && canonical != 0).then(|| depth_view.filter(|&f| allowed(f)).unwrap_or(canonical))
+        };
+        let Some(depth_format) = depth_format else {
+            skip("depth texture has an unexpected format or size");
+            return;
+        };
+        let vectors_format = {
+            let d = desc(&vectors);
+            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width >= u64::from(render[0])
+                && d.Height >= render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1;
+            if ok {
+                match d.Format.0 as u32 {
+                    33 | 34 => Some(34),
+                    15 | 16 => Some(16),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        let Some(vectors_format) = vectors_format else {
+            skip("motion vector texture has an unexpected format or size");
+            return;
+        };
+        let Some(guides) = crate::rr::gather(list, render, crate::rr::FFX_HDR, None) else { return };
+        // The conversion pass and ours leave the list with heap, root signature and
+        // pipeline of their own: the next title bind sets them again.
+        self.after_foreign(list);
+        let Some(view) = guides.view else { return };
+        let guide_ok = |t: &ID3D12Resource, format: u32| {
+            let d = desc(t);
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && d.Width >= u64::from(render[0])
+                && d.Height >= render[1]
+                && d.DepthOrArraySize == 1
+                && d.MipLevels == 1
+                && d.SampleDesc.Count == 1
+                && d.Format.0 as u32 == format
+        };
+        if !guide_ok(&guides.normals, 10)
+            || !guide_ok(&guides.specular, 10)
+            || guides.hit.as_ref().is_some_and(|h| !guide_ok(h, 54))
+        {
+            skip("guide textures have an unexpected format or size");
+            return;
+        }
+        let alt_ref = alt.as_ref().map(|(t, r)| (t, *r));
+        let input = crate::rayregen::real::FrameInput {
+            render,
+            radiance: &radiance,
+            radiance_title,
+            radiance_alt: alt_ref,
+            radiance_out: &radiance_out,
+            radiance_out_title,
+            depth: &depth,
+            depth_format,
+            vectors: &vectors,
+            vectors_format,
+            guides: Some(&guides),
+            view,
+            jitter,
+            water: false,
+        };
+        list.keep(&radiance);
+        if let Some((t, _)) = &alt {
+            list.keep(t);
+        }
+        list.keep(&radiance_out);
+        list.keep(&depth);
+        list.keep(&vectors);
+        list.keep(&guides.normals);
+        list.keep(&guides.specular);
+        if let Some(hit) = &guides.hit {
+            list.keep(hit);
+        }
+        let _ = crate::rayregen::real::record_frame(list, &input);
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -6500,10 +7176,45 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            #[cfg(target_arch = "x86_64")]
+            let stand_prefetch = stand_prefetch_enabled() && staged_here;
+            // Records taken three entries ahead: slot read now, stage entry
+            // prefetched, consumed when the walk reaches it.
+            #[cfg(target_arch = "x86_64")]
+            let mut ahead = [[0u64; 4]; 3];
+            #[cfg(target_arch = "x86_64")]
+            let mut ahead_ok = [false; 3];
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                let prefetched = if stand_prefetch && ahead_ok[i % 3] {
+                    ahead_ok[i % 3] = false;
+                    Some(ahead[i % 3])
+                } else {
+                    None
+                };
+                #[cfg(target_arch = "x86_64")]
+                if stand_prefetch
+                    && let Some(j) = i.checked_add(3)
+                    && j < built.entries.len()
+                {
+                    let k3 = built.entries[j] & tablefill::INDEX;
+                    if title(k3).is_some() {
+                        let words = crate::descriptor::record_words(handle(k3));
+                        if let Some(crate::descriptor::DecodedRecord::Staged(r3)) =
+                            crate::descriptor::record_from_words(words)
+                        {
+                            crate::descriptor::stage::prefetch_entry(&r3);
+                        }
+                        ahead[j % 3] = words;
+                        ahead_ok[j % 3] = true;
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);
+                #[cfg(target_arch = "x86_64")]
+                let record = prefetched.unwrap_or_else(|| title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k))));
+                #[cfg(not(target_arch = "x86_64"))]
                 let record = title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)));
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
@@ -7681,9 +8392,9 @@ impl State {
         &mut self,
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
-        arguments: u64,
-        count: Option<u64>,
+        records: crate::indirect::Records,
     ) -> bool {
+        let (arguments, count) = (records.address, records.counter);
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -7761,6 +8472,15 @@ impl State {
             },
             None => None,
         };
+        // Full-resolution water resolve (VDK 0.9.1 #533, from Nerr/larp-nerr
+        // f73e22b via aqu1nex): the title records its temporal resolve at
+        // half size, though the full-size record beside it is populated.
+        let water = if kind == DISPATCH && max == 1 && count.is_none() {
+            self.water_arguments(p, &records, args.span())
+        } else {
+            None
+        };
+        let arguments = water.as_ref().map_or(arguments, |r| r.address);
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -7773,7 +8493,8 @@ impl State {
         };
         let exempt = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()))
+            .filter(|_| !water.as_ref().is_some_and(|r| r.needs_split));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         // Distant windows (#4360): their culling dispatch wrote both the
@@ -7927,6 +8648,9 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
+        if exec_kind == DISPATCH {
+            self.rayregen_water(list, p);
+        }
         let ran = match exec_kind {
             DRAW | INDEXED => self.prepare_with(list, p, exec_kind == INDEXED),
             MESH => self.prepare_with(list, p, false),
@@ -8006,6 +8730,7 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             inc_dispatched();
+            self.rayregen_reflection(list, p);
         } else {
             inc_drawn();
         }
@@ -8735,6 +9460,25 @@ fn window_fence_setting(value: Option<&str>) -> bool {
 
 /// `LARP_WINDOW_FENCE=0` leaves the distant windows to the title's barriers.
 #[cold]
+/// `LARP_STAND_PREFETCH` (default on, x86_64; `0`/`off`/`false`/`no` turns it
+/// off): while standing a transient table, look three entries ahead and
+/// prefetch each staged record's stage entry.
+#[cfg(target_arch = "x86_64")]
+fn stand_prefetch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_STAND_PREFETCH").ok().is_some_and(|v| {
+            let v = v.trim();
+            v == "0"
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no")
+        });
+        tracing::info!(on, "perf: prefetch staged descriptors (LARP_STAND_PREFETCH)");
+        on
+    })
+}
+
 fn window_fence_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

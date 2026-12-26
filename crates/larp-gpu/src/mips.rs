@@ -661,15 +661,18 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+use crate::host::mip_early::{Batch as UploadBatch, Ticket as UploadTicket};
+static OPS: Mutex<UploadBatch> = Mutex::new(UploadBatch::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
 /// What waits for the submission about to start, in order.
-pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+pub(crate) fn take() -> (Vec<Op>, UploadTicket) {
+    let batch = OPS.lock().unwrap_or_else(|e| e.into_inner()).take();
+    crate::host::mip_early::prepare();
+    batch
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -868,6 +871,54 @@ fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
     missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
 }
 
+/// `LARP_MIP_REPAIR`: on unless `0` or `off`. A growth that missed a piece keeps the complete
+/// texture shown, and a read of a whole in-place image fills in the pieces the one shown lacks.
+/// Off: an incomplete growth is shown as it is.
+fn mip_repair() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_MIP_REPAIR").ok().as_deref().map(str::trim), Some("0" | "off")))
+}
+
+/// The levels a change of `r` to those from `first` on brings: those it does not hold. A volume
+/// is read whole, so its change brings every level when a failed or waiting change could leave a
+/// gap between the new levels and those shown.
+fn level_delta(r: &Record, first: u32) -> (u32, u32) {
+    let before = r.target;
+    if mip_repair()
+        && first < before
+        && r.key[0] == D3D12_RESOURCE_DIMENSION_TEXTURE3D.0 as u32
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > before)
+            || r.changes.iter().any(|c| c.first > before))
+    {
+        return (first, levels_of(r).max(first));
+    }
+    (first, before.max(first))
+}
+
+/// The levels to detile from a read of `len` bytes at `offset` for the change `c`: those it
+/// brings, or every one it will hold where the read has the whole unshifted 2D image and the
+/// texture shown lacks some. [`record_pieces`] widens the change once they have all landed.
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    let layout = shape.layout();
+    if mip_repair()
+        && offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && !c.found
+        && c.new.0 < c.new.1
+        && c.new.1 < layout.desc.mips
+        && layout.desc.dimension == larp_formats::texture::Dimension::Tex2d
+        && (!r.shown_whole
+            || r.shown.as_ref().is_none_or(|(base, ..)| *base > c.new.1)
+            || r.changes.front().is_some_and(|front| front.id != c.id))
+    {
+        return (c.first, layout.desc.mips);
+    }
+    c.new
+}
+
 /// The in-place handle's level set becomes the levels from `first` on
 /// (fewer than it holds: a growth, whose new levels' reads follow; more: a
 /// drop, with no read). The change is open until [`issued`]; the handle
@@ -882,7 +933,8 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
+        let delta = level_delta(r, first);
+        open_change(&mut m.store, r, first, delta);
     });
 }
 
@@ -1233,13 +1285,15 @@ pub fn landed(into: Destination, ok: bool) {
         let id = b.change?;
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let c = r.changes.iter_mut().find(|c| c.id == id)?;
+        let i = r.changes.iter().position(|c| c.id == id)?;
+        let c = &r.changes[i];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            let new = read_levels(r, c, &shape, b.offset, b.memory.len);
+            return Some((b, Work::Change { id, shape, hosted, new, cpu, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[i].open -= 1;
         advance(&mut m.store, handle, r);
         None
     });
@@ -1765,7 +1819,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     let layout = shape.layout();
-    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let three_d = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
+    let slices = if three_d { 1 } else { layout.slices };
     let missing = missing_pieces(&shape, c.new, &c.done);
     if missing > 0 {
         premise(PLACE, || {
@@ -1784,6 +1839,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
+    let mut copied = (0, 0);
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
@@ -1810,9 +1866,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     whole = false;
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
-                add(CARD_COPIES, subresources.len() as u64);
-                add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
+                    copied = (subresources.len() as u64, bytes);
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
             }
@@ -1824,6 +1879,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             }
         }
     }
+    // A complete texture stays shown, and stays the source of later copies, where this change
+    // missed a piece. A first 2D upload is shown all the same: there is nothing better.
+    if mip_repair() && (three_d || r.shown_whole) && (!whole || c.first >= layout.desc.mips) {
+        return;
+    }
+    add(CARD_COPIES, copied.0);
+    add(CARD_BYTES, copied.1);
     exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
@@ -1899,6 +1961,10 @@ struct Stored {
     users: u32,
     since: u64,
     bytes: u64,
+    /// Packed `crate::host::moment()` when this texture became kept (`users == 0`).
+    kept_moment: u64,
+    /// True if this kept texture was previously evicted by proactive trim and re-requested.
+    back: bool,
     /// Its tier in [`Store::kept`] ([`kept_tier`]): `TIER_FINE` with both
     /// `LARP_SMART_TRIM` and `LARP_VIEW_RESIDENCY` off.
     tier: u8,
@@ -1911,6 +1977,10 @@ struct Stored {
     /// With [`kept_check`]: its pieces' hashes.
     hashes: Option<Arc<Hashes>>,
 }
+
+/// Recently proactively-trimmed kept textures (`Name -> trimmed_moment`) for
+/// `made_again` thrash-backoff feedback.
+const TRIMMED_RECENT_CAP: usize = 2048;
 
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
@@ -1926,6 +1996,8 @@ struct Store {
     evict_at: BTreeMap<(u64, u64), Name>,
     tick: u64,
     kept_bytes: u64,
+    /// Recently proactively-trimmed kept textures for thrash-backoff feedback.
+    trimmed_recent: HashMap<Name, u64>,
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
@@ -1942,6 +2014,10 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if let Some(trimmed_at) = self.trimmed_recent.remove(&name) {
+                crate::cardmem::trim::made_again(crate::cardmem::trim::Kind::Mips, trimmed_at);
+                self.trimmed_recent.insert(name, 0);
+            }
             return None;
         };
         if s.key != *key {
@@ -1989,6 +2065,14 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
+        let back = match self.trimmed_recent.remove(&name) {
+            Some(0) => true,
+            Some(trimmed_at) => {
+                crate::cardmem::trim::made_again(crate::cardmem::trim::Kind::Mips, trimmed_at);
+                true
+            }
+            None => false,
+        };
         self.by_name.insert(
             name,
             Stored {
@@ -1997,6 +2081,8 @@ impl Store {
                 users: 1,
                 since: 0,
                 bytes: 0,
+                kept_moment: 0,
+                back,
                 tier: TIER_FINE,
                 deadline: None,
                 reuses: 0,
@@ -2025,6 +2111,7 @@ impl Store {
         let deadline = unseen_deadline(kept_frame, tier, s.reuses, view);
         self.tick += 1;
         (s.since, s.bytes, s.tier, s.deadline) = (self.tick, bytes, tier, deadline);
+        s.kept_moment = crate::host::moment();
         self.kept.insert((tier, self.tick), name);
         if let Some(deadline) = deadline {
             self.evict_at.insert((deadline, self.tick), name);
@@ -2146,11 +2233,63 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+
+    fn trim_offer(&self, ms: u64, frames: u64, out: &mut Vec<crate::cardmem::trim::Candidate>) {
+        let (mut cold, mut held_count) = (0u64, 0u64);
+        for (&(tier, since), &name) in &self.kept {
+            let Some(s) = self.by_name.get(&name) else { continue };
+            if s.users != 0 || s.bytes == 0 || !crate::host::long_ago(s.kept_moment, ms, frames) {
+                continue;
+            }
+            let held = Arc::strong_count(&s.hosted) > 1 || s.hosted.is_busy();
+            cold += 1;
+            if held {
+                held_count += 1;
+            }
+            out.push(crate::cardmem::trim::Candidate {
+                kind: crate::cardmem::trim::Kind::Mips,
+                key: [since, u64::from(tier)],
+                used: s.kept_moment,
+                bytes: s.bytes,
+                held,
+                back: s.back,
+            });
+        }
+        crate::cardmem::trim::note_offer(crate::cardmem::trim::Kind::Mips, cold, held_count);
+    }
+
+    fn trim_let_go(&mut self, chosen: &[crate::cardmem::trim::Candidate], frame: u64, now: u64) -> (u64, u64) {
+        let (mut objects, mut bytes) = (0u64, 0u64);
+        for c in chosen {
+            let key = (c.key[1] as u8, c.key[0]);
+            let Some(&name) = self.kept.get(&key) else { continue };
+            let eligible = self.by_name.get(&name).is_some_and(|s| {
+                s.users == 0
+                    && s.kept_moment == c.used
+                    && Arc::strong_count(&s.hosted) == 1
+                    && !s.hosted.is_busy()
+            });
+            if !eligible {
+                continue;
+            }
+            self.kept.remove(&key);
+            if let Some(n) = self.drop_named(frame, name) {
+                objects += 1;
+                bytes = bytes.saturating_add(n);
+                if self.trimmed_recent.len() >= TRIMMED_RECENT_CAP {
+                    self.trimmed_recent.clear();
+                }
+                self.trimmed_recent.insert(name, now);
+            }
+        }
+        (objects, bytes)
+    }
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    let _ = target;
+    cap.unwrap_or(128 << 20)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2381,6 +2520,28 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
+/// Offers cold kept mip textures to the proactive VRAM trimmer (`Kind::Mips`).
+/// Strictly non-blocking (`MIPS.try_lock()`).
+pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<crate::cardmem::trim::Candidate>) {
+    let Ok(mut g) = MIPS.try_lock() else { return };
+    if let Some(m) = g.as_mut() {
+        m.store.trim_offer(ms, frames, out);
+    }
+}
+
+/// Evicts chosen cold kept mip textures. Returns counts for the trimmer.
+pub(crate) fn trim_let_go(chosen: &[crate::cardmem::trim::Candidate]) -> crate::cardmem::trim::Gone {
+    let mut gone = crate::cardmem::trim::Gone::none();
+    let Ok(mut g) = MIPS.try_lock() else { return gone };
+    let Some(m) = g.as_mut() else { return gone };
+    let frame = crate::frame::current();
+    let now = crate::host::moment().max(1);
+    let (objects, bytes) = m.store.trim_let_go(chosen, frame, now);
+    gone.objects = objects;
+    gone.bytes = bytes;
+    gone
+}
+
 /// The store's look at the card's memory once per frame (`Host::mips_send`,
 /// larpcity #3035): avoids acquiring the global `MIPS` mutex on every split
 /// submission within the same frame. Check the pools at most once a frame,
@@ -2457,6 +2618,13 @@ const COMPACT_RETRY_FRAMES: u64 = 8;
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Set by the proactive VRAM trimmer to run a calm compaction slice even below
+/// the normal pressure threshold, so heap slack is returned to the driver.
+static COMPACT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn request_compaction() {
+    COMPACT_REQUESTED.store(true, Relaxed);
+}
 
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
@@ -2506,11 +2674,16 @@ fn check_compaction(frame: u64) {
     });
     let figures = crate::cardmem::figures();
     let threshold = figures.map_or(0, crate::cardmem::compaction_threshold);
-    let Some(card_over) = compaction_pressure(figures.map(|f| (f, threshold)), always) else { return };
+    let requested = COMPACT_REQUESTED.swap(false, Relaxed);
+    let pressure = compaction_pressure(figures.map(|f| (f, threshold)), always);
+    if pressure.is_none() && !requested {
+        return;
+    }
+    let card_over = pressure.unwrap_or(false);
     let calm = !card_over;
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
-    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over || requested) {
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
@@ -2518,6 +2691,9 @@ fn check_compaction(frame: u64) {
         let Ok(mut guard) = MIPS.try_lock() else { return };
         let Some(m) = guard.as_mut() else { return };
         if compact(m, &sparse, calm) {
+            if requested {
+                COMPACT_REQUESTED.store(true, Relaxed);
+            }
             return;
         }
     }
@@ -3818,8 +3994,8 @@ mod kept_limit_tests {
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
-        assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 128 << 20);
+        assert_eq!(kept_limit(u64::MAX, None), 128 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
     }

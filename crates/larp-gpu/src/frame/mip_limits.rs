@@ -35,12 +35,11 @@ pub(super) fn frame() {
     }
     // Serialize origin samples and live cap changes with the pacing clock.
     let mut guard = super::clock();
-    let Some(clock) = guard.as_mut() else {
+    let Some(target) = guard.timer.as_ref().map(|timer| timer.interval) else {
         return;
     };
-    let target = clock.interval;
     let quarters = sample(
-        &mut clock.mip_sample,
+        &mut guard.mip_sample,
         Instant::now(),
         target,
         under_pressure(),

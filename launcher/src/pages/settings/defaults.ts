@@ -72,9 +72,10 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const changed = changedSettings(sections)
   const keys = section.keys.filter(key => changed.has(key))
   const bindingReset = keys.some(key => key.startsWith('bindings.'))
-  if (section.id === 'graphics' && activeConsoleProfile() === 'ps5-pro') {
+  const profile = activeConsoleProfile()
+  if (section.id === 'graphics' && profile === 'ps5-pro') {
     // Restore curated Pro overrides before clearing the Graphics section.
-    const { settings } = consoleProfileEdit(state.boot.defaultLaunch.console)
+    const { settings } = consoleProfileEdit(profile)
     for (const [key, value] of Object.entries(settings)) {
       if (value === 'default') delete state.values[key]
       else state.values[key] = value

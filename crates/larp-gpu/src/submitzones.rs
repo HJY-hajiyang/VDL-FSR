@@ -13,6 +13,9 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
@@ -89,6 +92,280 @@ thread_local! {
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
 }
 
+/// Per-stage time of the submit path, in microseconds (`LARP_SUBMIT_PROFILE=1`,
+/// off by default: the five-second report is diagnostics only). The innermost
+/// place counts.
+pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
+static STAGE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
+
+fn profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = matches!(
+            std::env::var("LARP_SUBMIT_PROFILE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes")
+        );
+        // A marker file in the layer's data folder (`%APPDATA%\app.skuza.vodka\
+        // larp-profile.on`) turns the report on too, so a launcher started
+        // without the variable (a shortcut, a single running instance) still
+        // profiles. Delete the file to turn it off again.
+        let marker = std::env::var_os("APPDATA")
+            .map(|dir| std::path::PathBuf::from(dir).join("app.skuza.vodka").join("larp-profile.on").is_file())
+            .unwrap_or(false);
+        env || marker
+    })
+}
+
+struct Current {
+    place: Place,
+    since: Instant,
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Current>> = const { RefCell::new(None) };
+}
+
+fn account() {
+    CURRENT.with(|c| {
+        if let Some(cur) = c.borrow_mut().take() {
+            STAGE_US[cur.place as usize].fetch_add(cur.since.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    });
+}
+
+fn begin(place: Place) {
+    if !profile_on() {
+        return;
+    }
+    account();
+    CURRENT.with(|c| *c.borrow_mut() = Some(Current { place, since: Instant::now() }));
+}
+
+/// Named parts of the submission measured with [`timed`].
+pub(crate) const T_OWNED_SENDS: usize = 0;
+pub(crate) const T_COPY_SEND: usize = 1;
+pub(crate) const T_READBACK_UP: usize = 2;
+pub(crate) const T_HEAP_SEND: usize = 3;
+pub(crate) const T_HEAP_CUT: usize = 4;
+pub(crate) const T_SIGNAL_COPIES: usize = 5;
+pub(crate) const T_SPARSE_SEND: usize = 6;
+pub(crate) const T_POOLHEAP_SEND: usize = 7;
+pub(crate) const T_FLUSH_ZEROS: usize = 8;
+pub(crate) const T_TEXTURE_SEND: usize = 9;
+pub(crate) const T_SMALL_SEND: usize = 10;
+pub(crate) const T_HEAP_SEND_EARLY: usize = 11;
+pub(crate) const T_SPARSE_CHECK: usize = 12;
+pub(crate) const T_HEAP_COPY: usize = 13;
+pub(crate) const T_FEED_FLUSH: usize = 14;
+pub(crate) const T_FEED_TAKE: usize = 15;
+pub(crate) const T_FEED_COALESCE: usize = 16;
+pub(crate) const T_FEED_WRITERS: usize = 17;
+pub(crate) const T_SCATTER_PLAN: usize = 18;
+pub(crate) const T_SCATTER_ACQUIRE: usize = 19;
+pub(crate) const T_SCATTER_RECORD: usize = 20;
+pub(crate) const T_COPY_PREPARE: usize = 21;
+pub(crate) const T_COPY_RECORD: usize = 22;
+pub(crate) const T_TEX_MIPS: usize = 23;
+pub(crate) const T_TEX_DRAIN: usize = 24;
+pub(crate) const T_TEX_DUE: usize = 25;
+pub(crate) const T_TEX_LINGER: usize = 26;
+pub(crate) const T_FEED_PARTITION: usize = 27;
+pub(crate) const T_FEED_BLOCKS: usize = 28;
+pub(crate) const T_FEED_ASSEMBLE: usize = 29;
+pub(crate) const T_PRELUDE_FILLS: usize = 30;
+pub(crate) const T_PRELUDE_FLUSH: usize = 31;
+pub(crate) const T_PRELUDE_FOLD: usize = 32;
+const TIMED: usize = 33;
+static TIMED_US: [AtomicU64; TIMED] = [const { AtomicU64::new(0) }; TIMED];
+const TIMED_NAMES: [&str; TIMED] = [
+    "owned_sends",
+    "copy_send",
+    "readback_up",
+    "heap_send",
+    "heap_cut",
+    "signal_copies",
+    "sparse_send",
+    "poolheap_send",
+    "slab_zeros",
+    "texture_send",
+    "small_send",
+    "heap_send_early",
+    "sparse_check",
+    "heap_copy",
+    "feed_flush",
+    "feed_take",
+    "feed_coalesce",
+    "feed_writers",
+    "scatter_plan",
+    "scatter_acquire",
+    "scatter_record",
+    "copy_prepare",
+    "copy_record",
+    "tex_mips",
+    "tex_drain",
+    "tex_due",
+    "tex_linger",
+    "feed_partition",
+    "feed_blocks",
+    "feed_assemble",
+    "prelude_fills",
+    "prelude_flush",
+    "prelude_fold",
+];
+static HEAP_COPIES: AtomicU64 = AtomicU64::new(0);
+static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Fed-heap drains since the last report: compute scatter calls and the
+/// copies they carried; copy-queue fallback calls and their copies.
+static SCATTER_CALLS: AtomicU64 = AtomicU64::new(0);
+static SCATTER_COPIES: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_CALLS: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a fed-heap drain sent by the compute scatter.
+pub(crate) fn note_scatter(copies: usize) {
+    if profile_on() {
+        SCATTER_CALLS.fetch_add(1, Ordering::Relaxed);
+        SCATTER_COPIES.fetch_add(copies as u64, Ordering::Relaxed);
+    }
+}
+
+/// Counts a fed-heap drain sent to the copy queue instead of the scatter.
+pub(crate) fn note_heap_copy_send(copies: usize) {
+    if profile_on() {
+        FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed);
+        FALLBACK_COPIES.fetch_add(copies as u64, Ordering::Relaxed);
+    }
+}
+/// Fed-heap small-write coalescing since the last report: small writes taken,
+/// blocks they were coalesced into, and the blocks' bytes.
+static FEED_WRITES: AtomicU64 = AtomicU64::new(0);
+static FEED_WRITE_BYTES: AtomicU64 = AtomicU64::new(0);
+static FEED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static FEED_BLOCK_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Counts the fed-heap copies a drain hands to its callback.
+pub(crate) fn note_heap(copies: usize, bytes: u64) {
+    if profile_on() {
+        HEAP_COPIES.fetch_add(copies as u64, Ordering::Relaxed);
+        HEAP_BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Counts one submit-side small-write coalescing pass: `writes` small writes
+/// of `write_bytes` bytes into `blocks` coalesced blocks of `block_bytes`
+/// bytes (the difference is bridged gaps).
+pub(crate) fn note_feed(writes: usize, write_bytes: u64, blocks: usize, block_bytes: u64) {
+    if profile_on() {
+        FEED_WRITES.fetch_add(writes as u64, Ordering::Relaxed);
+        FEED_WRITE_BYTES.fetch_add(write_bytes, Ordering::Relaxed);
+        FEED_BLOCKS.fetch_add(blocks as u64, Ordering::Relaxed);
+        FEED_BLOCK_BYTES.fetch_add(block_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Times `f` into a named part of the submission (`LARP_SUBMIT_PROFILE`).
+pub(crate) fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
+    if !profile_on() {
+        return f();
+    }
+    let t = Instant::now();
+    let r = f();
+    TIMED_US[slot].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    r
+}
+
+/// Logs the submit stages per frame since the last call, and clears them.
+pub(crate) fn report(frames: f64) {
+    if !profile_on() || frames <= 0.0 {
+        return;
+    }
+    const NAMED: [(Place, &str); PLACES] = [
+        (Place::Lock, "lock"),
+        (Place::Plan, "plan"),
+        (Place::Blocked, "blocked"),
+        (Place::Sweep, "sweep"),
+        (Place::Begin, "begin"),
+        (Place::AskOnce, "ask_once"),
+        (Place::Steps, "steps"),
+        (Place::Preludes, "preludes"),
+        (Place::Flush, "flush"),
+        (Place::Snapshots, "snapshots"),
+        (Place::PiecesSend, "pieces_send"),
+        (Place::TextureSend, "texture_send"),
+        (Place::SmallSend, "small_send"),
+        (Place::CardBefore, "card_before"),
+        (Place::Execute, "execute"),
+        (Place::After, "after"),
+        (Place::Sync, "sync"),
+        (Place::Queue, "title_queue"),
+        (Place::Join, "join"),
+        (Place::Most, "most"),
+        (Place::Land, "land"),
+        (Place::Release, "release"),
+        (Place::Present, "present"),
+        (Place::Signal, "signal"),
+        (Place::Wait, "wait"),
+        (Place::FrameWait, "frame_wait"),
+    ];
+    let mut parts = Vec::new();
+    let mut total = 0u64;
+    for (place, name) in NAMED {
+        let us = STAGE_US[place as usize].swap(0, Ordering::Relaxed);
+        if us == 0 {
+            continue;
+        }
+        total += us;
+        parts.push(format!("{name} {:.2}", us as f64 / 1e3 / frames));
+    }
+    let mut named = Vec::new();
+    let mut named_total = 0u64;
+    for (i, name) in TIMED_NAMES.iter().enumerate() {
+        let us = TIMED_US[i].swap(0, Ordering::Relaxed);
+        if us == 0 {
+            continue;
+        }
+        named_total += us;
+        named.push(format!("{name} {:.2}", us as f64 / 1e3 / frames));
+    }
+    if parts.is_empty() && named.is_empty() {
+        return;
+    }
+    if !parts.is_empty() {
+        tracing::info!(
+            "submit stages per frame (ms): total {:.2}; {}",
+            total as f64 / 1e3 / frames,
+            parts.join(", ")
+        );
+    }
+    let heap_copies = HEAP_COPIES.swap(0, Ordering::Relaxed);
+    let heap_bytes = HEAP_BYTES.swap(0, Ordering::Relaxed);
+    let feed_writes = FEED_WRITES.swap(0, Ordering::Relaxed);
+    let feed_write_bytes = FEED_WRITE_BYTES.swap(0, Ordering::Relaxed);
+    let feed_blocks = FEED_BLOCKS.swap(0, Ordering::Relaxed);
+    let feed_block_bytes = FEED_BLOCK_BYTES.swap(0, Ordering::Relaxed);
+    let scatter_calls = SCATTER_CALLS.swap(0, Ordering::Relaxed);
+    let scatter_copies = SCATTER_COPIES.swap(0, Ordering::Relaxed);
+    let fallback_calls = FALLBACK_CALLS.swap(0, Ordering::Relaxed);
+    let fallback_copies = FALLBACK_COPIES.swap(0, Ordering::Relaxed);
+    if !named.is_empty() {
+        tracing::info!(
+            "submit parts per frame (ms): total {:.2}; {}; heap: {:.0} copies {:.2} MB; scatter: {:.1} calls {:.0} copies, copy queue: {:.1} calls {:.0} copies; feed small: {:.0} writes {:.2} MB -> {:.0} blocks {:.2} MB",
+            named_total as f64 / 1e3 / frames,
+            named.join(", "),
+            heap_copies as f64 / frames,
+            heap_bytes as f64 / 1e6 / frames,
+            scatter_calls as f64 / frames,
+            scatter_copies as f64 / frames,
+            fallback_calls as f64 / frames,
+            fallback_copies as f64 / frames,
+            feed_writes as f64 / frames,
+            feed_write_bytes as f64 / 1e6 / frames,
+            feed_blocks as f64 / frames,
+            feed_block_bytes as f64 / 1e6 / frames,
+        );
+    }
+}
+
 fn of(place: Place) -> Zone {
     use larp_tracy::location as at;
     if !larp_tracy::connected() {
@@ -129,30 +406,57 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    outer_place: Option<Place>,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
+    let outer_place = if profile_on() {
+        CURRENT.with(|c| {
+            let mut c = c.borrow_mut();
+            if let Some(cur) = c.take() {
+                STAGE_US[cur.place as usize].fetch_add(cur.since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                Some(cur.place)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if profile_on() {
+        CURRENT.with(|c| *c.borrow_mut() = Some(Current { place, since: Instant::now() }));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_place };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_place }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    if profile_on() {
+        account();
+        CURRENT.with(|c| *c.borrow_mut() = Some(Current { place: Place::Lock, since: Instant::now() }));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, outer_place: None };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, outer_place: None }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if profile_on() {
+            account();
+            if let Some(place) = self.outer_place.take() {
+                CURRENT.with(|c| *c.borrow_mut() = Some(Current { place, since: Instant::now() }));
+            }
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +471,7 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    begin(place);
     if !larp_tracy::ON {
         return;
     }

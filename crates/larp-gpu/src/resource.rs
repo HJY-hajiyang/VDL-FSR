@@ -1216,11 +1216,20 @@ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>
 /// with 12 GB. A title texture is memory the title has either way; its host
 /// copy is the card's.
 struct Hosted {
-    /// The host copy (and twin) once made (write-once; lock-free reads).
-    /// Taken out again only when the title releases the resource.
-    made: std::sync::OnceLock<Made>,
-    /// Serializes one-time creation of `made` (never acquired on hot steady-state reads).
-    make_lock: std::sync::Mutex<()>,
+    /// Non-trimmable textures (`!fills(&desc)`: render targets, depth-stencil,
+    /// UAVs): write-once, lock-free on the hot path.
+    made_fixed: std::sync::OnceLock<Made>,
+    /// Re-creatable read-only title textures (`fills(&desc)`): shared-read
+    /// lock supporting lossless proactive trim + on-demand remake.
+    made_trimmable: std::sync::RwLock<Option<Made>>,
+    /// Serializes one-time creation into `made_fixed` / `made_trimmable`.
+    making: std::sync::Mutex<()>,
+    /// Packed `(frame << 32) | tenths` timestamp of last use.
+    used: std::sync::atomic::AtomicU64,
+    /// Packed timestamp when the host copy was last proactively trimmed (`0` if not).
+    trimmed: std::sync::atomic::AtomicU64,
+    /// True once a proactively trimmed texture had to be re-created (`made_again`).
+    back: std::sync::atomic::AtomicBool,
     /// The layout (a `D3D12_BARRIER_LAYOUT`; for a creation with a legacy
     /// state, the layout of that state) and clear value the title created
     /// the texture with.
@@ -1251,6 +1260,41 @@ struct Hosted {
     /// [`create_committed3`]): its host copy is made castable to them too
     /// (`crate::formatviews`).
     casts: Box<[u32]>,
+}
+
+impl Hosted {
+    fn get_made(&self, trimmable: bool) -> Option<Made> {
+        if trimmable {
+            self.made_trimmable.read().unwrap_or_else(|e| e.into_inner()).clone()
+        } else {
+            self.made_fixed.get().cloned()
+        }
+    }
+
+    fn has_made(&self, trimmable: bool) -> bool {
+        if trimmable {
+            self.made_trimmable.read().unwrap_or_else(|e| e.into_inner()).is_some()
+        } else {
+            self.made_fixed.get().is_some()
+        }
+    }
+
+    fn set_made(&self, trimmable: bool, value: Made) -> bool {
+        if trimmable {
+            let mut guard = self.made_trimmable.write().unwrap_or_else(|e| e.into_inner());
+            let was_empty = guard.is_none();
+            *guard = Some(value);
+            was_empty
+        } else {
+            self.made_fixed.set(value).is_ok()
+        }
+    }
+
+    fn take_made(&mut self) -> Option<Made> {
+        self.made_fixed
+            .take()
+            .or_else(|| self.made_trimmable.get_mut().unwrap_or_else(|e| e.into_inner()).take())
+    }
 }
 
 /// How a title texture came to be, for the texture events' counts.
@@ -1557,26 +1601,32 @@ pub(crate) fn host_waits(this: This) -> bool {
     let r = resource(this);
     r.desc.dimension != BUFFER
         && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.made.get().is_none()
+        && !r.host.has_made(fills(&r.desc))
 }
 
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted(this: This, make: bool) -> Option<Made> {
-    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
     let r = resource(this);
     if r.desc.dimension == BUFFER {
         return None;
     }
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    let trimmable = fills(&r.desc);
+    if make {
+        // Release store BEFORE reading `made_trimmable` pairs with Acquire load
+        // inside `trim_let_go`'s write lock so a live use can never race eviction.
+        crate::host::note_used(&r.host.used);
+    }
+    if let Some(m) = r.host.get_made(trimmable) {
+        return Some(m);
     }
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
-    let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(m) = r.host.made.get() {
-        return Some(m.clone());
+    let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = r.host.get_made(trimmable) {
+        return Some(m);
     }
     if r.host.refused.load(Relaxed) {
         return None;
@@ -1634,6 +1684,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         host.casts = casts;
     }
     COPIES_MADE.fetch_add(1, Relaxed);
+    let trimmed = r.host.trimmed.swap(0, AcqRel);
+    if trimmed != 0 {
+        r.host.back.store(true, Relaxed);
+        crate::cardmem::trim::made_again(crate::cardmem::trim::Kind::Texture, trimmed);
+    }
     let host = std::sync::Arc::new(host);
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
@@ -1644,7 +1699,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         crate::texevents::object_made(this, &host);
     }
     let made: Made = (host, twin);
-    let _ = r.host.made.set(made.clone());
+    let _ = r.host.set_made(trimmable, made.clone());
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
     crate::descriptor::texture_made(this as usize);
@@ -1764,7 +1819,7 @@ pub(crate) fn census() -> Census {
         let r = unsafe { &*(at as *const Resource) };
         let start = r.data() as usize;
         let place = usize::from(!(matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e)));
-        let made = r.host.made.get();
+        let made = r.host.get_made(fills(&r.desc));
         if place == 0 {
             let kind = match r.desc.flags {
                 f if f & 2 != 0 => 0,
@@ -1869,8 +1924,7 @@ pub(crate) fn census() -> Census {
         let in_pool = matches!(r.backing, Backing::Address(_)) && pool.iter().any(|&(s, e)| s <= start && start < e);
         let twin = r
             .host
-            .made
-            .get()
+            .get_made(fills(&r.desc))
             .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
@@ -2141,7 +2195,7 @@ pub(crate) fn placed_census() -> [u64; 3] {
     let mut out = [placed.len() as u64, 0, 0];
     for p in placed {
         let r = resource(p as This);
-        if r.host.made.get().is_some() {
+        if r.host.has_made(fills(&r.desc)) {
             out[1] += 1;
             out[2] += footprint(&r.desc).map_or(0, |f| f.size);
         }
@@ -2230,7 +2284,8 @@ pub(crate) fn host_copy_fed(this: This) -> Option<bool> {
     if this.is_null() {
         return None;
     }
-    resource(this).host.made.get().map(|(h, _)| h.fed())
+    let r = resource(this);
+    r.host.get_made(fills(&r.desc)).map(|(h, _)| h.fed())
 }
 
 /// A title texture's host copy if it is made, without making it.
@@ -2239,6 +2294,100 @@ pub(crate) fn host_copy_made(this: This) -> Option<std::sync::Arc<HostTexture>> 
         return None;
     }
     hosted(this, false).map(|made| made.0)
+}
+
+/// Whether `r` can be losslessly re-created on demand from live title CPU/pool
+/// memory: read-only (`fills`), event-fed, never GPU-written, not a placed-view
+/// alias or handle-backed mip, and not residing in the RT alias pool.
+fn made_again_whole(r: &Resource, pool: &[(usize, usize)]) -> bool {
+    use std::sync::atomic::Ordering::Acquire;
+    if !fills(&r.desc)
+        || !r.host.evented.load(Acquire)
+        || r.host.host_written.load(Acquire)
+        || r.host.placed.load(Acquire)
+    {
+        return false;
+    }
+    match r.backing {
+        Backing::Handle(_) => false,
+        Backing::Address(a) => !pool.iter().any(|&(s, e)| s <= a as usize && (a as usize) < e),
+        Backing::Committed(_) | Backing::Placed { .. } => true,
+    }
+}
+
+fn copy_held(host: &std::sync::Arc<HostTexture>) -> bool {
+    std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1
+}
+
+/// Offers cold re-creatable title texture host copies to the proactive VRAM
+/// trimmer (`Kind::Texture`). Strictly non-blocking (`try_lock` / `try_read`).
+pub(crate) fn trim_offer(ms: u64, frames: u64, out: &mut Vec<crate::cardmem::trim::Candidate>) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let pool = crate::regions::pool_ranges();
+    let Ok(all) = TEXTURES.try_lock() else { return };
+    let (mut cold, mut held) = (0u64, 0u64);
+    for &at in all.iter() {
+        // SAFETY: every texture removes itself from `TEXTURES` under this lock in `Drop`.
+        let r = unsafe { &*(at as *const Resource) };
+        if !made_again_whole(r, &pool) {
+            continue;
+        }
+        let used = r.host.used.load(Acquire);
+        if !crate::host::long_ago(used, ms, frames) {
+            continue;
+        }
+        let Ok(made) = r.host.made_trimmable.try_read() else { continue };
+        let Some((host, _)) = made.as_ref() else { continue };
+        let is_held = copy_held(host);
+        cold += 1;
+        if is_held {
+            held += 1;
+        }
+        out.push(crate::cardmem::trim::Candidate {
+            kind: crate::cardmem::trim::Kind::Texture,
+            key: [at as u64, 0],
+            used,
+            bytes: host.bytes,
+            held: is_held,
+            back: r.host.back.load(Relaxed),
+        });
+    }
+    crate::cardmem::trim::note_offer(crate::cardmem::trim::Kind::Texture, cold, held);
+}
+
+/// Evicts the chosen cold re-creatable title texture host copies after
+/// re-verifying re-creatability, TOCTOU `used == c.used` under the write lock,
+/// and `!copy_held(host)`. Returns payloads for fence-gated retirement
+/// outside all table locks.
+pub(crate) fn trim_let_go(chosen: &[crate::cardmem::trim::Candidate]) -> crate::cardmem::trim::Gone {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    let pool = crate::regions::pool_ranges();
+    let now = crate::host::moment().max(1);
+    let mut gone = crate::cardmem::trim::Gone::none();
+    let Ok(all) = TEXTURES.try_lock() else { return gone };
+    for c in chosen {
+        let at = c.key[0] as usize;
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: `at` is verified live in `TEXTURES` under its lock.
+        let r = unsafe { &*(at as *const Resource) };
+        if !made_again_whole(r, &pool) {
+            continue;
+        }
+        let Ok(mut made) = r.host.made_trimmable.try_write() else { continue };
+        if r.host.used.load(Acquire) != c.used {
+            continue;
+        }
+        if !matches!(made.as_ref(), Some((host, _)) if !copy_held(host)) {
+            continue;
+        }
+        if let Some(m) = made.take() {
+            r.host.trimmed.store(now, Release);
+            gone.push(m.0.bytes, m);
+        }
+    }
+    gone
 }
 
 /// Whether `this` is one of our resources (a pointer the title hands back).
@@ -2626,8 +2775,12 @@ fn new_resource(
         heap_flags,
         backing,
         host: Hosted {
-            made: std::sync::OnceLock::new(),
-            make_lock: std::sync::Mutex::new(()),
+            made_fixed: std::sync::OnceLock::new(),
+            made_trimmable: std::sync::RwLock::new(None),
+            making: std::sync::Mutex::new(()),
+            used: std::sync::atomic::AtomicU64::new(0),
+            trimmed: std::sync::atomic::AtomicU64::new(0),
+            back: std::sync::atomic::AtomicBool::new(false),
             layout,
             // SAFETY: the title passes a whole clear value (the format,
             // then color or depth and stencil: 5 words) or null.
@@ -2677,7 +2830,7 @@ impl Drop for Resource {
         // Retire staged views before taking the host copy: kept views hold a
         // host resource clone that must drop first.
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        let made = self.host.made.take();
+        let made = self.host.take_made();
         #[cfg(feature = "diagnostics")]
         if made
             .as_ref()
@@ -2967,7 +3120,7 @@ fn at_handle(handle: u64, desc: ResourceDesc, layout: u32, clear: *const c_void,
     };
     let resource = new_resource(desc, DEFAULT, 0, Backing::Handle(handle), COMMON, clear, &[]);
     let host = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
-    let _ = resource.host.made.set((host, None));
+    let _ = resource.host.set_made(fills(&resource.desc), (host, None));
     resource.host.host_written.store(true, std::sync::atomic::Ordering::Relaxed);
     // (Refused, the object is dropped here, and names the handle no more.)
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
@@ -3000,7 +3153,7 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = r.host.get_made(fills(&r.desc)).map(|(h, _)| h);
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).
@@ -3048,7 +3201,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
         let r = resource(this);
         let d = &r.desc;
         // (Not asked through `hosted`: looking is no use.)
-        let fed = r.host.made.get().map(|(h, _)| h.fed());
+        let fed = r.host.get_made(fills(&r.desc)).map(|(h, _)| h.fed());
         let host = match fed {
             None => "none",
             Some(true) => "fed",

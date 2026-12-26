@@ -102,7 +102,7 @@ export function renderSection(section: Section, filtering: boolean): string {
     case 'upscaling':
       return `${group('Upscaling', fields(['upscaler', 'upscaler_mode', 'upscaler_sharpening']))}${group('Frame Generation', fields(['frame_generation', 'frame_generator']))}${state.nrSupported ? nrSettingRow() : ''}`
     case 'quality':
-      return `${group('Graphics Quality', fields(['texture_detail', 'draw_scale']))}${group('World Density', fields(['crowd_density', 'traffic_density']))}`
+      return `${group('Graphics Quality', fields(['texture_detail', 'texture_sharpness', 'rain_fix', 'weatherFix', 'draw_scale', 'full_reflections']))}${group('World Density', fields(['crowd_density', 'traffic_density']))}`
     case 'effects':
       return `${group('Lens', fields(['motion_blur', 'depth_of_field']))}${group('Screen', fields(['vignette', 'aim_vignette', 'dark_edges', 'heat_haze']))}`
     case 'controls':

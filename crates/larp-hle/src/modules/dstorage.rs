@@ -483,6 +483,8 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// Its queue's class (0 low, 1 normal, 2 high, 3 real-time).
+    class: usize,
 }
 
 // SAFETY: as for `Lane`.
@@ -637,7 +639,10 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
+        let shield = (shield_on() && (job.class >= 2 || matches!(job.into, Some(Destination::Buffer(_)))))
+            .then(Shield::raise);
         let result = execute(&job.request, job.into.as_ref());
+        drop(shield);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -705,6 +710,104 @@ fn yield_to_translators() {
     let end = std::time::Instant::now() + std::time::Duration::from_millis(yield_cap_ms());
     while larp_gpu::list::translators_awaited() && std::time::Instant::now() < end {
         std::thread::sleep(std::time::Duration::from_micros(250));
+    }
+}
+
+// Ported from vdk 0.9.2 `dstorage/shield.rs` (GPL-3.0), adapted to this
+// worker pool: a critical read (a high or real-time queue, or one landing
+// into a mip buffer) runs at `HIGHEST` within a rolling budget of 60 ms of
+// wall time per 100 ms across workers, else at `ABOVE_NORMAL`; `NORMAL` again
+// when it ends.
+
+/// `LARP_DSTORAGE_SHIELD` (default on; `0` / `off` turns it off).
+fn shield_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !matches!(
+            std::env::var("LARP_DSTORAGE_SHIELD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF")
+        );
+        if on {
+            tracing::info!("perf: DirectStorage worker priority shield for critical reads (LARP_DSTORAGE_SHIELD) on=true");
+        }
+        on
+    })
+}
+
+const SHIELD_LIMIT: std::time::Duration = std::time::Duration::from_millis(60);
+const SHIELD_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+const PRIORITY_NORMAL: i32 = 0;
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
+const PRIORITY_HIGHEST: i32 = 2;
+
+struct ShieldBudget {
+    spent: std::time::Duration,
+    charges: std::collections::VecDeque<(std::time::Instant, std::time::Duration)>,
+}
+
+static SHIELD_BUDGET: Mutex<ShieldBudget> = Mutex::new(ShieldBudget {
+    spent: std::time::Duration::ZERO,
+    charges: std::collections::VecDeque::new(),
+});
+
+impl ShieldBudget {
+    fn available(&mut self, now: std::time::Instant) -> bool {
+        while let Some(&(end, cost)) = self.charges.front() {
+            if now.saturating_duration_since(end) < SHIELD_WINDOW {
+                break;
+            }
+            self.charges.pop_front();
+            self.spent = self.spent.saturating_sub(cost);
+        }
+        self.spent < SHIELD_LIMIT
+    }
+
+    fn charge(&mut self, now: std::time::Instant, wall: std::time::Duration) {
+        self.spent += wall;
+        self.charges.push_back((now, wall));
+    }
+}
+
+#[cfg(windows)]
+fn set_worker_priority(level: i32) -> bool {
+    // SAFETY: pseudo-handle is valid for the current thread.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            level,
+        ) != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn set_worker_priority(_level: i32) -> bool {
+    false
+}
+
+/// Raises this worker's priority for a critical read; restores `NORMAL` on drop.
+struct Shield(std::time::Instant);
+
+impl Shield {
+    fn raise() -> Self {
+        let available = {
+            let mut budget = SHIELD_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+            budget.available(std::time::Instant::now())
+        };
+        let level = if available { PRIORITY_HIGHEST } else { PRIORITY_ABOVE_NORMAL };
+        if !set_worker_priority(level) {
+            // Never leave a worker at an earlier raise without restoring.
+            set_worker_priority(PRIORITY_NORMAL);
+        }
+        Shield(std::time::Instant::now())
+    }
+}
+
+impl Drop for Shield {
+    fn drop(&mut self) {
+        set_worker_priority(PRIORITY_NORMAL);
+        let now = std::time::Instant::now();
+        let wall = now.saturating_duration_since(self.0);
+        SHIELD_BUDGET.lock().unwrap_or_else(|e| e.into_inner()).charge(now, wall);
     }
 }
 
@@ -801,6 +904,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            class,
         })
     }
 
@@ -1710,6 +1814,23 @@ mod queue_tests {
         assert_eq!(yield_ms_for(Some("no")), 0);
         assert_eq!(yield_ms_for(Some(" 4 ")), 4);
         assert_eq!(yield_ms_for(Some("500")), 20);
+    }
+
+    #[test]
+    fn shield_budget_is_a_rolling_allowance() {
+        let mut b = ShieldBudget { spent: std::time::Duration::ZERO, charges: std::collections::VecDeque::new() };
+        let at = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        assert!(b.available(at));
+        b.charge(at, ms(40));
+        assert!(b.available(at + ms(30)));
+        b.charge(at + ms(30), ms(30));
+        assert!(!b.available(at + ms(50)));
+        // The first charge leaves the window after 100 ms.
+        assert!(b.available(at + ms(100)));
+        assert_eq!(b.spent, ms(30));
+        assert!(b.available(at + ms(131)));
+        assert_eq!(b.spent, std::time::Duration::ZERO);
     }
 
     #[test]

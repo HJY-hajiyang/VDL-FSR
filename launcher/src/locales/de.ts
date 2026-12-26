@@ -1276,4 +1276,10 @@ export default {
   "Loading launcher configuration": "Launcher-Konfiguration wird geladen",
   "Initializing runtime environment": "Laufzeitumgebung wird initialisiert",
   "Preparing workspace and interface": "Arbeitsbereich und Oberfläche werden vorbereitet",
+  "Texture sharpness": "Texturschärfe",
+  "Sharp keeps fine texture detail when upscaling, as the title asks. Soft is one level softer, for grating or fabric that shimmers. Off looks blurry.": "Scharf behält feine Texturdetails beim Hochskalieren bei, wie vom Titel vorgegeben. Weich ist eine Stufe weicher, für Gitter oder Stoff, der flimmert. Aus sieht unscharf aus.",
+  "Sharp": "Scharf",
+  "Soft": "Weich",
+  "Rain Fix override": "Regenkorrektur überschreiben",
+  "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.": "Standard folgt dem Launcher. Ein oder Aus überschreibt es sofort. Missionen und Zwischensequenzen behalten ihren eigenen Regen.",
 } satisfies Record<string, string>

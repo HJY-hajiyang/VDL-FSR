@@ -255,7 +255,12 @@ pub(crate) fn hash_amd_settings(hash: &mut blake3::Hasher) {
         hash.update(b"amd");
         // RDNA 2 needs per-lane descriptor indices in one additional program,
         // even if a kill-policy override makes both generations look identical.
-        hash.update(&[u8::from(larp_shader::emit::host_is_rdna2())]);
+        // RDNA 3 and Wine decide the early helper-lane check (`LARP_HELPER_AT_ENTRY`).
+        hash.update(&[
+            u8::from(larp_shader::emit::host_is_rdna2()),
+            u8::from(larp_shader::emit::host_is_rdna3()),
+            u8::from(larp_shader::emit::host_is_wine()),
+        ]);
         if let Some(value) = larp_shader::emit::kills_go_on_key() {
             hash.update(b"LARP_KILLS_GO_ON=");
             hash.update(value.as_bytes());
@@ -849,6 +854,13 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs: Vec::new(),
+        promoted_srvs: Vec::new(),
+        promoted_table_srvs: Vec::new(),
+        promoted_bundle: 0,
+        promoted_samplers: Vec::new(),
+        promoted_table_uavs: Vec::new(),
+        raw_uav_shift_base: 0,
     })
 }
 

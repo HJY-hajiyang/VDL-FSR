@@ -1275,4 +1275,10 @@ export default {
   "Loading launcher configuration": "Carregando a configuração do launcher",
   "Initializing runtime environment": "Inicializando o ambiente de execução",
   "Preparing workspace and interface": "Preparando o espaço de trabalho e a interface",
+  "Texture sharpness": "Nitidez das texturas",
+  "Sharp keeps fine texture detail when upscaling, as the title asks. Soft is one level softer, for grating or fabric that shimmers. Off looks blurry.": "Nítido mantém detalhes finos das texturas ao fazer upscaling, como o título pede. Suave é um nível mais suave, para grades ou tecidos que cintilam. Desligado fica embaçado.",
+  "Sharp": "Nítido",
+  "Soft": "Suave",
+  "Rain Fix override": "Substituição da correção de chuva",
+  "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.": "Padrão segue o launcher. Ligado ou Desligado substitui na hora. Missões e cenas mantêm sua própria chuva.",
 } satisfies Record<string, string>

@@ -1261,10 +1261,41 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// `LARP_DESCRIPTOR_COARSE_STRIPES` (default on; `0`/`off`/`false`/`no`
+/// turns it off): eight adjacent 32-byte slots share one stripe counter,
+/// so a burst of neighbouring slots updates one counter, not eight.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+fn coarse_stripes_requested(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        let v = v.trim();
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+fn coarse_stripes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| coarse_stripes_requested(std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES").ok().as_deref()))
+}
+
+// A single immutable choice for all producers and consumers.
+#[inline(always)]
+fn stripe_shift() -> u32 {
+    static SHIFT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *SHIFT.get_or_init(|| if coarse_stripes_on() { COARSE_STRIPE_SHIFT } else { 0 })
+}
+
+/// The stripe of the record at `handle`: by its 32-byte slot, grouped when
+/// coarse stripes are on. Mix heap offsets after grouping, so all slots in
+/// a group agree.
+#[inline(always)]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
-    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+    const _: () = assert!(STRIPES.is_power_of_two());
+    let slot = (handle >> (5 + stripe_shift())) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1332,6 +1363,26 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
     }
 }
 
+/// Spin iterations before yielding or parking in `WaitOnAddress` under burst
+/// descriptor write contention: keeps fast cache-miss retries without burning
+/// SMT sibling cores on <=16T CPUs when a writer is preempted.
+const READ_RECORD_YIELD: u32 = 16;
+const READ_RECORD_SPINS: u32 = 32;
+
+fn read_yield_enabled(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `LARP_DESC_READ_YIELD` (default on; `0` turns it off): yield the CPU once
+/// before parking so a preempted writer can run.
+#[inline]
+fn yield_on_retry(spins: u32) -> bool {
+    static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        read_yield_enabled(std::env::var("LARP_DESC_READ_YIELD").ok().as_deref())
+    });
+    (READ_RECORD_YIELD..READ_RECORD_SPINS).contains(&spins) && spins.is_multiple_of(16) && *ENABLED
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
@@ -1361,7 +1412,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        } else if spins >= 32 {
+        } else if spins >= READ_RECORD_SPINS {
             if descriptor_park_enabled() {
                 wait_for_writer(stripe, before);
             }
@@ -1372,7 +1423,11 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
         {
             again = true;
         }
-        std::hint::spin_loop();
+        if yield_on_retry(spins) {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
     }
 }
 
@@ -2039,10 +2094,26 @@ mod placed_view_tests {
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131072, 1048576] {
+        let coarse = stripe_shift() == COARSE_STRIPE_SHIFT;
+        // The low five bits of a handle are its place in a slot.
+        assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+        // Adjacent slots share a counter only when grouped (eight slots).
+        for i in 0..8u64 {
+            assert_eq!(std::ptr::eq(stripe(base), stripe(base + i * 32)), coarse);
+        }
+        for step in [256, 2048, 4096, 131072, 1048576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)));
         }
-        assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    #[test]
+    fn coarse_stripes_are_on_unless_turned_off() {
+        for value in [None, Some("1"), Some("on"), Some("garbage"), Some("")] {
+            assert!(crate::descriptor::coarse_stripes_requested(value));
+        }
+        for value in [Some("0"), Some("off"), Some(" OFF "), Some("False"), Some("no")] {
+            assert!(!crate::descriptor::coarse_stripes_requested(value));
+        }
     }
 
     #[test]

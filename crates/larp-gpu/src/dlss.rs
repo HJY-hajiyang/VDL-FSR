@@ -1611,6 +1611,26 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
+    if crate::rayregen::asked() {
+        crate::rayregen::probe_upscaler(
+            [color as usize, depth as usize, vectors as usize, exposure as usize, reactive as usize, out as usize],
+            render,
+            upscale,
+            jitter,
+            scale,
+            pre_exposure,
+            ctx.flags,
+        );
+        static PREPARED: std::sync::OnceLock<Result<String, String>> = std::sync::OnceLock::new();
+        static SAID: AtomicBool = AtomicBool::new(false);
+        let prepared = PREPARED.get_or_init(crate::rayregen::prepare);
+        if !SAID.swap(true, Relaxed) {
+            match prepared {
+                Ok(line) => tracing::info!(%line, "FSR Ray Regeneration: device probe"),
+                Err(why) => tracing::warn!(%why, "FSR Ray Regeneration: device probe failed"),
+            }
+        }
+    }
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }

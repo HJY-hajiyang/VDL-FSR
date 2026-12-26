@@ -328,14 +328,16 @@ impl<H> ReuseSlabs<H> {
         Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
     }
 
-    fn sweep(&self, idle: impl Fn(u64) -> bool) {
+    fn sweep(&self, idle: impl Fn(u64) -> bool) -> u64 {
         let mut gone = Vec::new();
-        let Ok(mut pools) = self.pools.try_lock() else { return };
+        let Ok(mut pools) = self.pools.try_lock() else { return 0 };
         for pool in pools.iter_mut() {
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
+        let bytes = gone.iter().map(|h| h.size).sum::<u64>();
         drop(pools);
         drop(gone);
+        bytes
     }
 }
 
@@ -530,16 +532,18 @@ fn budget_gate_enabled() -> bool {
     })
 }
 
-fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) {
-    let Ok(mut locked) = slabs.try_lock() else { return };
+fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> u64 {
+    let Ok(mut locked) = slabs.try_lock() else { return 0 };
     let mut gone = Vec::new();
     for bin in &mut locked.bins {
         if let Some(now) = bin.take_if(|n| Arc::strong_count(&n.book) == 1 && idle(n.last_used)) {
             gone.push(now);
         }
     }
+    let bytes = gone.iter().map(|n| n.book.capacity).sum::<u64>();
     drop(locked);
     drop(gone);
+    bytes
 }
 
 /// Called by the once-per-second host sweep. External resource references
@@ -558,9 +562,22 @@ pub(crate) fn sweep() {
     };
     let idle = |stamp| crate::host::long_ago(stamp, ms, frames);
     if reuse_enabled() {
-        REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
+        let _ = REUSE_SLABS.sweep(|stamp| f.over_budget() || idle(stamp));
     } else {
-        trim_idle(&SLABS, idle);
+        let _ = trim_idle(&SLABS, idle);
+    }
+}
+
+/// Proactive trimmer hook: releases every idle/empty owned-copy slab now,
+/// returning bytes reclaimed.
+pub(crate) fn trim_spare() -> u64 {
+    if !enabled() {
+        return 0;
+    }
+    if reuse_enabled() {
+        REUSE_SLABS.sweep(|_| true)
+    } else {
+        trim_idle(&SLABS, |_| true)
     }
 }
 

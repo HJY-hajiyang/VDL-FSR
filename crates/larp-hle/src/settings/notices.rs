@@ -58,7 +58,7 @@ fn splash_notice() {
                 "F10 Menu · F11 Neural Rendering · F9 Performance",
             )
             .to_string(),
-            tag: "0.6.1".to_string(),
+            tag: "0.6.2".to_string(),
             accent: NoteAccent::Brand,
         },
     );

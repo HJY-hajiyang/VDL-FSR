@@ -547,6 +547,37 @@ fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
     spare_idle_for(empty_since, now, SPARE_IDLE_MS)
 }
 
+/// Releases empty card-local `ID3D12Heap` spares beyond `keep` per card kind
+/// immediately (zero hold delay), so proactive trims and OOM recovery can
+/// return VRAM to the driver.
+pub(crate) fn drain_empty_card_heaps(keep: usize) -> u64 {
+    let mut released: Vec<(Kind, Heap)> = Vec::new();
+    {
+        let mut pools = pools();
+        for kind in [Kind::Card, Kind::CardTilesFixed, Kind::CardGeometryTiles] {
+            let mut kept = 0usize;
+            for slot in &mut pools[kind as usize].heaps {
+                if !slot.as_ref().is_some_and(Heap::empty) {
+                    continue;
+                }
+                if kept < keep {
+                    kept += 1;
+                    continue;
+                }
+                if let Some(h) = slot.take() {
+                    released.push((kind, h));
+                }
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    for (kind, h) in released {
+        bytes = bytes.saturating_add(h.size);
+        release(kind, Some(h));
+    }
+    bytes
+}
+
 /// Releases cold, fully empty DEFAULT heaps (`Card`, `CardTilesFixed` and
 /// `CardGeometryTiles`) under local memory pressure. The pool lock covers the age check and
 /// removal, so a racing allocation either gets the heap and clears its age

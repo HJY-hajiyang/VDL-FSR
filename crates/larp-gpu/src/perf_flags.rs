@@ -13,6 +13,24 @@ pub(crate) fn env_bool(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
     })
 }
 
+/// Whether a default-on flag is on: unset, or anything but `0` / `off` /
+/// `false` / `no` (trimmed).
+pub(crate) fn default_on_flag(asked: Option<&str>) -> bool {
+    !asked.map(str::trim).is_some_and(|v| {
+        v == "0"
+            || v.eq_ignore_ascii_case("off")
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// Read and log once inside the caller's process-wide initializer.
+pub(crate) fn env_default_on(var: &str, label: &str) -> bool {
+    let on = default_on_flag(std::env::var(var).ok().as_deref());
+    tracing::info!(on, "perf: {label} ({var})");
+    on
+}
+
 /// Whether a flag's value leaves its optimization on: unset, or anything but
 /// `0` / `off`. The value is trimmed first: `set LARP_UPLOAD_ARENA_SHARED=0 ` in a
 /// `.cmd` keeps the space, and the switch must still turn the path off.

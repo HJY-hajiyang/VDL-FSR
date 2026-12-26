@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.6.1](https://img.shields.io/badge/release-v0.6.1-orange)](../../releases)
+[![Platform: Windows x64](https://img.shields.io/badge/platform-Windows%20x64-blue)](#requirements) [![GPU: AMD Radeon](https://img.shields.io/badge/GPU-AMD%20Radeon-red)](#requirements) [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green)](LICENSE) [![Release: v0.6.2](https://img.shields.io/badge/release-v0.6.2-orange)](../../releases)
 
 > VDL-FSR 是 VODKA / LARP 兼容层的 AMD 下游迭代版本，也是 VDK 系列迭代分支之一，同时是首个原生内置 XeSS 多帧生成的分支——相关实现已联合提交至 VDK-RDNA 分支作者，在兼容层内直接解锁 2× / 3× / 4× / 6× 帧生成，而非通过 OptiScaler 或外部 DLL 注入。
 >

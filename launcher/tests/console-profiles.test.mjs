@@ -22,17 +22,38 @@ function reset({ console = 'series-x', values = {} } = {}) {
   state.hardware = { vramBytes: 16 * 2 ** 30 }
 }
 
-test('console selector offers PS5 Pro and its preset uses Series X plus title overrides', () => {
+test('console selector offers the three VDK profiles and PS5 Pro uses Series X plus VDK 0.9.2 overrides', () => {
   const field = launchFields.find(f => f.key === 'console')
   assert.deepEqual(field.choices.map(([id]) => id), ['series-s', 'series-x', 'ps5-pro'])
-  assert.equal(Object.keys(PS5_PRO_DETAIL).length, 47)
+  assert.equal(field.description, 'Series S saves VRAM. Series X adds detail. PS5 Pro maxes visuals (12 GB+ VRAM).')
+  assert.equal(Object.keys(PS5_PRO_DETAIL).length, 48)
   assert.equal(PS5_PRO_DETAIL.bvh_quality, 'ultra')
   assert.equal(PS5_PRO_DETAIL.vehicle_max_texture_quality, 'ultra')
-  assert.equal(PS5_PRO_DETAIL.texture_streaming_quality, 'medium')
+  assert.equal(PS5_PRO_DETAIL.texture_streaming_quality, 'high')
+  assert.equal(PS5_PRO_DETAIL.ped_max_texture_quality, 'ultra')
+  assert.equal(PS5_PRO_DETAIL.ped_prop_max_texture_quality, 'ultra')
+  assert.equal(PS5_PRO_DETAIL.weapon_max_texture_quality, 'high')
+  assert.equal(PS5_PRO_DETAIL.volumetrics_quality, 'high')
+  assert.equal(PS5_PRO_DETAIL.vrs_enabled, 'off')
+  assert.equal(PS5_PRO_DETAIL.reflection_quality, 'ultra')
+  assert.equal(PS5_PRO_DETAIL.full_reflections, 'on')
+  assert.equal(PS5_PRO_DETAIL.local_shadow_quality, 'high')
+  assert.equal(PS5_PRO_DETAIL.async_compute_enabled, 'on')
   reset()
   const edit = consoleProfileEdit('ps5-pro')
   assert.equal(edit.launch.console, 'series-x')
+  assert.equal(edit.launch.weatherFix, undefined)
+  assert.equal(edit.launch.rtUltra, undefined)
   assert.deepEqual(edit.settings, { ...PS5_PRO_DETAIL })
+})
+
+test('leaving PS5 Pro clears its untouched overrides including full_reflections', () => {
+  reset({ console: 'series-x', values: { ...PS5_PRO_DETAIL } })
+  assert.equal(activeConsoleProfile(), 'ps5-pro')
+  const edit = consoleProfileEdit('series-x')
+  assert.equal(edit.settings.full_reflections, 'default')
+  assert.equal(edit.settings.reflection_quality, 'default')
+  assert.equal(edit.settings.bvh_quality, 'default')
 })
 
 test('PS5 Pro is detected by majority match and stored as series-x', () => {
@@ -52,7 +73,7 @@ test('leaving PS5 Pro clears untouched preset values and keeps manual tweaks', (
   reset({ console: 'series-x', values: { ...PS5_PRO_DETAIL, vehicle_hd_count: '4' } })
   const edit = consoleProfileEdit('series-x')
   assert.equal(edit.launch.console, 'series-x')
-  assert.equal(Object.keys(edit.settings).length, 46)
+  assert.equal(Object.keys(edit.settings).length, 47)
   assert.equal(edit.settings.bvh_quality, 'default')
   assert.equal(edit.settings.vehicle_hd_count, undefined)
 })
@@ -81,6 +102,6 @@ test('undo restores the previous console and changed settings once', () => {
   assert.equal(undo.launch.console, 'series-x')
   assert.equal(undo.settings.bvh_quality, 'high')
   assert.equal(undo.settings.vehicle_hd_count, '4')
-  assert.equal(Object.keys(undo.settings).length, 47)
+  assert.equal(Object.keys(undo.settings).length, 48)
   assert.equal(takeConsoleUndo(), undefined)
 })

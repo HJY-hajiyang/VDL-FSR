@@ -116,8 +116,8 @@ function flushSettingWrites(flashLabel?: string): Promise<void> {
   return state.settingsQueue
 }
 
-function commitConsoleProfile(edit: { launch: { console: string }; settings: Values }, label: string): void {
-  state.config.launch.console = edit.launch.console
+function commitConsoleProfile(edit: { launch: { console: string; weatherFix?: boolean; asyncCompute?: boolean; rtUltra?: string }; settings: Values }, label: string): void {
+  Object.assign(state.config.launch, edit.launch)
   for (const [key, value] of Object.entries(edit.settings)) {
     state.pendingSettingWrites[key] = value
     if (value === 'default') delete state.values[key]
