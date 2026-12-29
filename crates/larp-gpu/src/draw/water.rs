@@ -159,6 +159,98 @@ impl State {
         }
         record.map(|address| FullRecord { address, needs_split: needs_split(written) })
     }
+
+    /// The host texture behind the SRV/UAV at `(table slot, dword)`, its title
+    /// resource and the view format the title's descriptor names, if any.
+    fn host_view_at(&self, compute: bool, slot: u8, dword: u32) -> Option<(ID3D12Resource, usize, Option<u32>)> {
+        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(slot))? else {
+            return None;
+        };
+        let handle = table + u64::from(dword) * 4;
+        let view = crate::descriptor::view(handle)?;
+        let (r, format) = match view {
+            View::Shader(r, desc) => (r, desc.map(|d| d[0])),
+            View::Unordered(r, _, desc) => (r, desc.map(|d| d[0])),
+            _ => return None,
+        };
+        let texture = crate::resource::host_resource(r as This).cloned()?;
+        Some((texture, r, format))
+    }
+
+    /// Runs the water reflection filter over the title's resolve output,
+    /// right after its dispatch (`9a33a94e28209a2f`): our own pass reads the
+    /// title's bound inputs and overwrites its two packed outputs.
+    pub(super) fn water_filter(&mut self, list: &HostList, p: &HostPipeline) {
+        let Some(stage) = p.stages.first() else { return };
+        if !stage.shader.hash.eq_ignore_ascii_case("9a33a94e28209a2f") {
+            return;
+        }
+        if !crate::water_filter::enabled() {
+            crate::water_filter::note_disabled();
+            return;
+        }
+        let Some((rays, _, _)) = self.host_view_at(true, 1, 48) else { return };
+        let Some((distances, _, _)) = self.host_view_at(true, 1, 16) else { return };
+        let Some((radiance, _, _)) = self.host_view_at(true, 1, 104) else { return };
+        let Some((surfaces, _, _)) = self.host_view_at(true, 1, 80) else { return };
+        let Some((depths, _, _)) = self.host_view_at(true, 1, 32) else { return };
+        let Some((out0, _, _)) = self.host_view_at(true, 1, 128) else { return };
+        let Some((out1, _, _)) = self.host_view_at(true, 1, 144) else { return };
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else { return };
+        let Some(heap) = self.heap_of(table) else { return };
+        let Some(handle) = view_handle(heap, table, 152) else { return };
+        let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else { return };
+        if size < 52 * 4 {
+            return;
+        }
+        let mut buf = [0u8; 0x1e0];
+        let len = (size as usize).min(buf.len());
+        // SAFETY: title memory named by the bound constant view.
+        if !crate::host::read_title(address as *const u8, &mut buf[..len]) {
+            return;
+        }
+        let Some(cam) = crate::water_filter::Cam::parse(&buf[..len]) else { return };
+        // SAFETY: live host textures.
+        let desc = |t: &ID3D12Resource| unsafe { t.GetDesc() };
+        let d = desc(&out0);
+        if d.Width == 0 || d.Height == 0 || d.Format.0 as u32 != 42 {
+            return;
+        }
+        let size = [d.Width as u32, d.Height as u32];
+        let same = |t: &ID3D12Resource, formats: &[u32]| {
+            let d = desc(t);
+            d.Width == u64::from(size[0]) && d.Height == size[1] && formats.contains(&(d.Format.0 as u32))
+        };
+        if !same(&rays, &[42])
+            || !same(&distances, &[34])
+            || !same(&radiance, &[26])
+            || !same(&surfaces, &[28])
+            || !same(&depths, &[39, 40])
+            || !same(&out1, &[42])
+        {
+            return;
+        }
+        let stronger = crate::water_filter::stronger();
+        let input = crate::water_filter::Inputs {
+            size,
+            rays: &rays,
+            distances: &distances,
+            radiance: &radiance,
+            surfaces: &surfaces,
+            depths: &depths,
+            out0: &out0,
+            out1: &out1,
+            cam,
+            stronger,
+            boost: if stronger { crate::water_filter::boost() } else { 1.0 },
+            light: crate::water_filter::light(),
+        };
+        if crate::water_filter::run(list, &input) {
+            // Our pass leaves its own heap, root signature and pipeline; the
+            // title's next bind sets its own again.
+            self.after_foreign(list);
+        }
+    }
 }
 
 #[cfg(test)]

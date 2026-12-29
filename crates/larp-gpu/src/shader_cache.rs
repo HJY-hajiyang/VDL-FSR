@@ -347,22 +347,83 @@ fn translation(
     // of earlier runs' pipelines, a title thread) translates with them; and part of the key
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
-    let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = match CACHE.get() {
-        Some(cache) => cached(
-            cache,
-            id,
-            build(),
-            larp_shader::emit::host_uses_wave32(),
-            larp_shader::emit::differs_by_diagnostics(container),
-            &postfx_key(larp_shader::emit::rules_for(container), strips),
-            container,
-            translate,
-        ),
-        None => translate(container),
+    // The finer cloud octaves (WingVIn's `cloud_detail`) for the programs that have
+    // the cloud shape: set around the translation as the strips, and part of the key
+    // of those programs alone.
+    let clouds = cloud_detail_for(container);
+    // The reflection shadow lookups (WingVIn's `hit_sun`) for the programs that
+    // shade a hit: set around the translation as the strips, and part of the key
+    // of those programs alone.
+    let shadows = reflection_shadows_for(container);
+    // The full-res sun shadow trace and the eight-group tile counts
+    // (`larp_gpu::sun_rays`): part of the key of those programs alone.
+    let sun = larp_shader::emit::sun_rays_for(container);
+    let plain = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
+    let run = |clouds: bool, shadows: (bool, bool), sun: bool| {
+        let translate = |c: &[u8]| {
+            larp_shader::emit::with_sun_rays(sun, || {
+                larp_shader::emit::with_reflection_shadows(shadows.0, shadows.1, || {
+                    larp_shader::emit::with_cloud_detail(clouds, || plain(c))
+                })
+            })
+        };
+        match CACHE.get() {
+            Some(cache) => cached(
+                cache,
+                id,
+                build(),
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &postfx_key(larp_shader::emit::rules_for(container), strips, clouds, shadows, sun),
+                container,
+                translate,
+            ),
+            None => translate(container),
+        }
     };
+    let mut out = run(clouds, shadows, sun);
+    // A cloud program the finer octaves keep from translating is translated as the
+    // title's own, so the clouds stay on screen (said once per program).
+    if clouds && out.is_err() {
+        tracing::warn!(
+            error = ?out.as_ref().err(),
+            "detailed clouds: a cloud program did not translate with the finer octaves; translated as the title's"
+        );
+        out = run(false, shadows, sun);
+    }
+    // A hit shading program the reflection shadow patches keep from translating is
+    // translated as the title's own, so the scene stays on screen.
+    if shadows != (false, false) && out.is_err() {
+        tracing::warn!(
+            error = ?out.as_ref().err(),
+            "reflection shadows: a hit shading program did not translate with the shadow patches; translated as the title's"
+        );
+        out = run(clouds, (false, false), sun);
+    }
+    // A sun trace program the full-res trace keeps from translating is translated as
+    // the title's own, so the shadows stay on screen.
+    if sun && out.is_err() {
+        tracing::warn!(
+            error = ?out.as_ref().err(),
+            "sharp sun shadows: a sun trace program did not translate with the full-res trace; translated as the title's"
+        );
+        out = run(clouds, shadows, false);
+    }
     if strips.any() {
         stripped(container, id, strips, &out);
+    }
+    if clouds && out.is_ok() {
+        tracing::info!("detailed clouds: a cloud program is translated with two more noise octaves");
+    }
+    if shadows != (false, false) && out.is_ok() {
+        static SAID: OnceLock<()> = OnceLock::new();
+        SAID.get_or_init(|| {
+            tracing::info!(
+                finest = shadows.0,
+                smooth = shadows.1,
+                "reflection shadows: hit shading programs are translated with the shadow patches"
+            );
+        });
     }
     out
 }
@@ -468,11 +529,13 @@ pub(crate) fn postfx_strips(container: &[u8]) -> Strips {
 }
 
 /// The key part of a program's rules by hash (`larp_shader::emit::rules_for`), with the screen
-/// effects left out of it: `rules` unchanged when none is, so every other program keeps its
-/// entry, whatever the options; else a digest of its own for each set of them, so a
-/// translation is never served to a run that leaves out other effects.
-fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
-    if !strips.any() {
+/// effects left out of it, the finer cloud octaves, the reflection shadow patches and the
+/// full-res sun trace in it: `rules` unchanged when none applies, so every other program keeps
+/// its entry, whatever the options; else a digest of its own for each set of them, so a
+/// translation is never served to a run that leaves out other effects or asks the clouds, the
+/// shadows or the sun differently.
+fn postfx_key(rules: [u8; 32], strips: Strips, clouds: bool, shadows: (bool, bool), sun: bool) -> [u8; 32] {
+    if !strips.any() && !clouds && shadows == (false, false) && !sun {
         return rules;
     }
     let mut hasher = blake3::Hasher::new();
@@ -483,8 +546,112 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
         u8::from(strips.gradient),
         u8::from(strips.dof),
         u8::from(strips.heat_haze),
+        u8::from(clouds),
+        u8::from(shadows.0),
+        u8::from(shadows.1),
+        u8::from(sun),
     ]);
     *hasher.finalize().as_bytes()
+}
+
+/// Whether the finer cloud octaves are asked (the `F10` `detailed_clouds` row,
+/// `LARP_DETAILED_CLOUDS = 1`); read once, at the first translation.
+static DETAILED_CLOUDS: AtomicBool = AtomicBool::new(false);
+static CLOUDS_ASKED: OnceLock<bool> = OnceLock::new();
+
+/// Adds the finer cloud octaves to the cloud programs (`on`) or leaves the title's clouds as
+/// they are (`F10` `detailed_clouds` row, `LARP_DETAILED_CLOUDS`). Given by `larp_hle::settings`
+/// when it loads, before the title runs: read once, at the first translation, so a later ask
+/// changes nothing until the next start.
+pub fn ask_detailed_clouds(on: bool) {
+    DETAILED_CLOUDS.store(on, Ordering::Relaxed);
+    if let Some(&asked) = CLOUDS_ASKED.get()
+        && asked != on
+    {
+        tracing::warn!(on, "detailed clouds: asked after the first translation, it takes effect at the next start");
+    }
+}
+
+fn cloud_detail_asked() -> bool {
+    *CLOUDS_ASKED.get_or_init(|| {
+        let on = DETAILED_CLOUDS.load(Ordering::Relaxed);
+        if on {
+            tracing::info!(
+                "detailed clouds (F10 detailed_clouds, LARP_DETAILED_CLOUDS = 1): cloud programs are translated with \
+                 two more noise octaves"
+            );
+        }
+        on
+    })
+}
+
+/// Whether `container`'s program has the cloud shape and is translated with the finer octaves
+/// when they are asked (`larp_shader::emit::cloud_detail_for`); false when not asked, without a
+/// look at the container.
+pub(crate) fn cloud_detail_for(container: &[u8]) -> bool {
+    cloud_detail_asked() && larp_shader::emit::cloud_detail_for(container)
+}
+
+/// Smooth and high-resolution reflection shadows asked (`F10` `smooth_reflection_shadows` /
+/// `sharp_reflection_shadows`, `LARP_SMOOTH_REFLECTION_SHADOWS` / `LARP_SHARP_REFLECTION_SHADOWS`):
+/// (smooth, finest), read once at the first translation.
+static SMOOTH_REFLECTION_SHADOWS: AtomicBool = AtomicBool::new(false);
+static SHARP_REFLECTION_SHADOWS: AtomicBool = AtomicBool::new(false);
+static REFLECTION_SHADOWS_ASKED: OnceLock<(bool, bool)> = OnceLock::new();
+
+/// Adds the four-tap reflection shadow smoothing to the hit shading programs (`on`) or leaves
+/// them as the title's (`F10` `smooth_reflection_shadows`, `LARP_SMOOTH_REFLECTION_SHADOWS`).
+/// Given by `larp_hle::settings` when it loads, before the title runs: read once, at the first
+/// translation, so a later ask changes nothing until the next start.
+pub fn ask_smooth_reflection_shadows(on: bool) {
+    SMOOTH_REFLECTION_SHADOWS.store(on, Ordering::Relaxed);
+    if let Some(&(_, asked)) = REFLECTION_SHADOWS_ASKED.get()
+        && asked != on
+    {
+        tracing::warn!(on, "reflection shadows: asked after the first translation, it takes effect at the next start");
+    }
+}
+
+/// Has the reflections read the finest shadow map off screen (`on`) or as the title's (`F10`
+/// `sharp_reflection_shadows`, `LARP_SHARP_REFLECTION_SHADOWS`); as
+/// [`ask_smooth_reflection_shadows`].
+pub fn ask_sharp_reflection_shadows(on: bool) {
+    SHARP_REFLECTION_SHADOWS.store(on, Ordering::Relaxed);
+    if let Some(&(asked, _)) = REFLECTION_SHADOWS_ASKED.get()
+        && asked != on
+    {
+        tracing::warn!(on, "reflection shadows: asked after the first translation, it takes effect at the next start");
+    }
+}
+
+fn reflection_shadows_asked() -> (bool, bool) {
+    *REFLECTION_SHADOWS_ASKED.get_or_init(|| {
+        let asked = (
+            SHARP_REFLECTION_SHADOWS.load(Ordering::Relaxed),
+            SMOOTH_REFLECTION_SHADOWS.load(Ordering::Relaxed),
+        );
+        if asked != (false, false) {
+            tracing::info!(
+                finest = asked.0,
+                smooth = asked.1,
+                "reflection shadows (F10 smooth_reflection_shadows / sharp_reflection_shadows, \
+                 LARP_SMOOTH_REFLECTION_SHADOWS / LARP_SHARP_REFLECTION_SHADOWS): hit shading programs are \
+                 translated with the shadow patches"
+            );
+        }
+        asked
+    })
+}
+
+/// The reflection shadow patches `container`'s program gets when they are asked
+/// (`larp_shader::emit::reflection_shadows_for`): (finest, smooth), both false when not asked,
+/// without a look at the container.
+pub(crate) fn reflection_shadows_for(container: &[u8]) -> (bool, bool) {
+    let (finest, smooth) = reflection_shadows_asked();
+    if !finest && !smooth {
+        return (false, false);
+    }
+    larp_shader::emit::reflection_shadows_for(container, finest, smooth)
 }
 
 /// Says that a program was given out with screen effects left out: a warning when it does not
@@ -881,23 +1048,29 @@ mod tests {
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {
         let none = Strips::default();
+        let no_shadows = (false, false);
         // Nothing left out: the key part is the rules' own, as before the strips existed.
-        assert_eq!(postfx_key([7; 32], none), [7; 32]);
-        assert_eq!(postfx_key([0; 32], none), [0; 32]);
+        assert_eq!(postfx_key([7; 32], none, false, no_shadows, false), [7; 32]);
+        assert_eq!(postfx_key([0; 32], none, false, no_shadows, false), [0; 32]);
         let keys = [
-            postfx_key([7; 32], Strips { vignette: true, ..none }),
-            postfx_key([7; 32], Strips { gradient: true, ..none }),
-            postfx_key([7; 32], Strips { dof: true, ..none }),
-            postfx_key([7; 32], Strips { heat_haze: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }),
-            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }),
+            postfx_key([7; 32], Strips { vignette: true, ..none }, false, no_shadows, false),
+            postfx_key([7; 32], Strips { gradient: true, ..none }, false, no_shadows, false),
+            postfx_key([7; 32], Strips { dof: true, ..none }, false, no_shadows, false),
+            postfx_key([7; 32], Strips { heat_haze: true, ..none }, false, no_shadows, false),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, ..none }, false, no_shadows, false),
+            postfx_key([7; 32], Strips { vignette: true, gradient: true, dof: true, heat_haze: true }, false, no_shadows, false),
+            postfx_key([7; 32], none, true, no_shadows, false),
+            postfx_key([7; 32], none, false, (true, false), false),
+            postfx_key([7; 32], none, false, (false, true), false),
+            postfx_key([7; 32], none, false, (true, true), false),
+            postfx_key([7; 32], none, false, no_shadows, true),
         ];
         for (n, key) in keys.iter().enumerate() {
             assert_ne!(*key, [7; 32]);
             assert!(keys[n + 1..].iter().all(|other| other != key));
         }
         // And of the rules too.
-        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+        assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }, false, no_shadows, false), keys[0]);
     }
 
     #[test]

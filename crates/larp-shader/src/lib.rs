@@ -22,7 +22,8 @@ pub mod wide_tiles;
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
 pub use native::{
-    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
+    HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, fspx_compute,
+    fspx_program, native_programs,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -58,10 +59,12 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/values.rs"),
         include_str!("emit/bitcode/pairs.rs"),
         include_str!("emit/by_hash.rs"),
+        include_str!("emit/cloud_detail.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/counted.rs"),
         include_str!("emit/f16native.rs"),
         include_str!("emit/halves.rs"),
+        include_str!("emit/hit_sun.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
@@ -78,6 +81,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/shader/nonuniform.rs"),
         include_str!("emit/sites.rs"),
+        include_str!("emit/sun_rays.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/validator.rs"),
         include_str!("emit/wave.rs"),

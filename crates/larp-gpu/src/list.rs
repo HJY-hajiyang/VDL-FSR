@@ -388,18 +388,29 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    // `ran` is looked up once per list: a flag per list instead of a linear scan.
+    let mut ran_flags = vec![false; lists.len()];
+    for &r in ran {
+        if let Some(flag) = ran_flags.get_mut(r) {
+            *flag = true;
+        }
+    }
+    // The spare states and idle lists are collected first and pushed under one
+    // lock each: a landed flight's lists came to dozens, and each lock was taken
+    // once per list.
+    let mut spares: Vec<crate::draw::State> = Vec::new();
+    let mut idles: Vec<(usize, Idle)> = Vec::new();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
             state.clear();
-            let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < SPARE_STATES_MOST {
-                spare.push(state);
+            if spares.len() < SPARE_STATES_MOST {
+                spares.push(state);
             }
         }
         drop(_uploads);
-        if !ran.contains(&i) {
+        if !ran_flags[i] {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
@@ -414,17 +425,31 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = idle.0[0].len() + idle.0[1].len();
-        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0[pool].push(Idle(host, bytes));
-            idle.1 += bytes;
-            if kept + 1 == IDLE_MOST.0 {
-                IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+        idles.push((pool, Idle(host, bytes)));
+    }
+    if !spares.is_empty() {
+        let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+        for state in spares {
+            if spare.len() < SPARE_STATES_MOST {
+                spare.push(state);
             }
-        } else {
-            #[cfg(feature = "diagnostics")]
-            crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+        }
+    }
+    if !idles.is_empty() {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        for (pool, entry) in idles {
+            let bytes = entry.1;
+            let kept = idle.0[0].len() + idle.0[1].len();
+            if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+                idle.0[pool].push(entry);
+                idle.1 += bytes;
+                if kept + 1 == IDLE_MOST.0 {
+                    IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            }
         }
     }
 }

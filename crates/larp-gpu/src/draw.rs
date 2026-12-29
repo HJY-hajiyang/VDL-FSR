@@ -1152,6 +1152,25 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// Trace-JIT V1 bind table cache: the last fast-path verdict for this
+    /// standing list (needs byte views, cached own-list lookup), keyed by
+    /// the table plan, its bitsets, list and place; cleared on rebuild/reuse.
+    table_fast: Option<TableFastCache>,
+}
+
+#[derive(Clone, Copy)]
+struct TableFastCache {
+    table_plan: usize,
+    named_ptr: usize,
+    named_len: usize,
+    slot_ptr: usize,
+    slot_len: usize,
+    every_slot: bool,
+    list: u64,
+    chunk: usize,
+    offset: u64,
+    needs_byte_views: bool,
+    cached_own: Option<(usize, u64, usize)>,
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1301,6 +1320,7 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.lasts_mask = 0;
+        self.table_fast = None;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1376,11 +1396,187 @@ impl Own {
 /// An entry of a list ([`State::list_entry`]): its word, whether its
 /// memory's work is owed again at its next use, how long the work done
 /// stands, and what the word is.
+#[derive(Clone, Copy)]
 struct Entry {
     word: u32,
     owed: bool,
     lasts: Lasts,
     own: Own,
+}
+
+const REC_CACHE_SLOTS: usize = 4096;
+
+/// Trace-JIT V1.6 record plan cache: one cached `list_entry` result for a
+/// record under the same state/list/live/heap/kind/read/counts. Only
+/// steady entries (`owed == false`, own not None) are cached.
+#[derive(Clone, Copy)]
+struct RecCacheEntry {
+    valid: bool,
+    state: usize,
+    list: u64,
+    live: u64,
+    heap: usize,
+    kind: ResourceType,
+    read: bool,
+    staged: bool,
+    counts: [u64; 4],
+    record: [u64; 4],
+    entry: Entry,
+    is_bytes: bool,
+}
+
+impl RecCacheEntry {
+    const EMPTY: RecCacheEntry = RecCacheEntry {
+        valid: false,
+        state: 0,
+        list: 0,
+        live: 0,
+        heap: 0,
+        kind: ResourceType::Srv,
+        read: false,
+        staged: false,
+        counts: [0; 4],
+        record: [0; 4],
+        entry: Entry { word: 0, owed: false, lasts: Lasts::List, own: Own::None },
+        is_bytes: false,
+    };
+}
+
+thread_local! {
+    static REC_CACHE: std::cell::RefCell<Vec<RecCacheEntry>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn rec_cache_kind(kind: ResourceType) -> u64 {
+    match kind {
+        ResourceType::Srv => 1,
+        ResourceType::Sampler => 2,
+        ResourceType::Cbv => 3,
+        ResourceType::Uav => 4,
+        ResourceType::Other(x) => 5 + u64::from(x),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rec_cache_hash(
+    record: [u64; 4],
+    list: u64,
+    live: u64,
+    heap: usize,
+    kind: ResourceType,
+    read: bool,
+    staged: bool,
+    counts: [u64; 4],
+    state: usize,
+) -> usize {
+    let mut h = 0x9e37_79b9_7f4a_7c15u64;
+    for w in record {
+        h ^= w;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 31;
+    }
+    h ^= list.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h = h.rotate_left(23) ^ live;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= (heap as u64) ^ (rec_cache_kind(kind) << 8) ^ (u64::from(read) << 16) ^ (u64::from(staged) << 17) ^ (state as u64);
+    for c in counts {
+        h ^= c;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    }
+    h ^= h >> 32;
+    (h as usize) & (REC_CACHE_SLOTS - 1)
+}
+
+impl State {
+    #[inline]
+    fn rec_cache_counts(&self) -> [u64; 4] {
+        [
+            crate::descriptor::stage::moved(),
+            self.seen.buffers_emptied,
+            self.seen.textures_emptied,
+            self.seen.objects_emptied,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec_cache_get(
+        &self,
+        list: &HostList,
+        heap_key: usize,
+        kind: ResourceType,
+        read: bool,
+        staged_here: bool,
+        record: [u64; 4],
+    ) -> Option<(Entry, bool)> {
+        let counts = self.rec_cache_counts();
+        let state = self as *const State as usize;
+        let list_id = list.id();
+        let live = self.live.serial();
+        let idx = rec_cache_hash(record, list_id, live, heap_key, kind, read, staged_here, counts, state);
+        REC_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                c.resize(REC_CACHE_SLOTS, RecCacheEntry::EMPTY);
+            }
+            let e = &c[idx];
+            if e.valid
+                && e.state == state
+                && e.list == list_id
+                && e.live == live
+                && e.heap == heap_key
+                && e.kind == kind
+                && e.read == read
+                && e.staged == staged_here
+                && e.counts == counts
+                && e.record == record
+            {
+                Some((e.entry, e.is_bytes))
+            } else {
+                None
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rec_cache_put(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        kind: ResourceType,
+        read: bool,
+        staged_here: bool,
+        record: [u64; 4],
+        entry: Entry,
+        is_bytes: bool,
+    ) {
+        if entry.owed || !matches!(entry.own, Own::View | Own::Refused) || is_bytes || record == [0; 4] {
+            return;
+        }
+        let counts = self.rec_cache_counts();
+        let state = self as *const State as usize;
+        let list_id = list.id();
+        let live = self.live.serial();
+        let idx = rec_cache_hash(record, list_id, live, heap_key, kind, read, staged_here, counts, state);
+        REC_CACHE.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.is_empty() {
+                c.resize(REC_CACHE_SLOTS, RecCacheEntry::EMPTY);
+            }
+            c[idx] = RecCacheEntry {
+                valid: true,
+                state,
+                list: list_id,
+                live,
+                heap: heap_key,
+                kind,
+                read,
+                staged: staged_here,
+                counts,
+                record,
+                entry,
+                is_bytes,
+            };
+        });
+    }
 }
 
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
@@ -1765,6 +1961,7 @@ fn table_constants(
     address: u64,
     size: u32,
 ) -> Option<Constants> {
+    let _tjit = crate::tjit::scope(crate::tjit::CONSTANT_VIEW);
     #[cfg(feature = "diagnostics")]
     use crate::descriptor::host::drawstat;
     // Fed in the card's memory (`crate::heapfeed`): read where it is, at its
@@ -3000,7 +3197,7 @@ impl State {
         };
         // The mask and the pipeline's samples and sample mask say it all: kept
         // until the title sets either.
-        let key = std::ptr::from_ref(p) as usize;
+        let key = (std::ptr::from_ref(p) as usize) ^ usize::from(crate::clean_detail_changes());
         if let Some((k, class)) = self.quad_classed
             && k == key
         {
@@ -3017,6 +3214,16 @@ impl State {
         let fields = [0, 1, 2, 3].map(|i| (mask >> (16 * i)) as u32 & all);
         if fields.iter().all(|&f| f == p.sample_mask & all) {
             return Quad::Whole;
+        }
+        // Clean detail changes (WingVIn's `sample_mask::detail_change`): a level
+        // of detail is drawn whole from half of the quad's pixels on, and not
+        // drawn before, so upscalers show no dots while it changes.
+        if crate::clean_detail_changes() {
+            match fields.iter().filter(|&&f| f == 0).count() {
+                1 | 2 => return Quad::Whole,
+                3 => return Quad::Pixels(0, false),
+                _ => {}
+            }
         }
         let pixels = fields.iter().enumerate().fold(0, |b, (i, &f)| b | u32::from(f != 0) << i);
         Quad::Pixels(pixels, fields.iter().any(|&f| f != 0 && f != all))
@@ -3259,13 +3466,8 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0));
-                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3280,10 +3482,6 @@ impl State {
                 }
                 continue;
             };
-            if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
-                gb_slots.push((record.resource as usize, fmt));
-            }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
@@ -3291,20 +3489,15 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
-        let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
-            gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
-        }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -3824,14 +4017,19 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
-        // The pass that gave a depth plane what shaders wrote to its twin
-        // (`HostList::twin_out`) left the list with state of its own.
-        if list.pass_state_left() {
-            self.mark_replay_needed(true);
+        let _tjit = crate::tjit::scope(crate::tjit::DRAW_BIND);
+        {
+            let _tjit = crate::tjit::scope(crate::tjit::BIND_REPLAY);
+            // The pass that gave a depth plane what shaders wrote to its twin
+            // (`HostList::twin_out`) left the list with state of its own.
+            if list.pass_state_left() {
+                self.mark_replay_needed(true);
+            }
+            if !compute {
+                self.flush_replay(list);
+            }
         }
-        if !compute {
-            self.flush_replay(list);
-        }
+        let _tjit_setup = crate::tjit::scope(crate::tjit::BIND_SETUP);
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -3930,6 +4128,7 @@ impl State {
         } else {
             None
         };
+        drop(_tjit_setup);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3962,15 +4161,18 @@ impl State {
             // its view tables through lists (`t<SLOT_TABLES>`).
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
-            let list_view = if plan.lists {
-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
-            } else {
-                #[cfg(feature = "diagnostics")]
-                if !plan.table_used.is_empty() {
-                    crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
+            let list_view = {
+                let _tjit = crate::tjit::scope(crate::tjit::BIND_TABLE_LISTS);
+                if plan.lists {
+                    self.table_lists(list, t, plan, compute, list_ctx, &mut made)
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    if !plan.table_used.is_empty() {
+                        crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
+                    }
+                    self.sampler_tables(list, &plan.table_used, compute);
+                    None
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
-                None
             };
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
@@ -3990,31 +4192,39 @@ impl State {
             // CBVs/SRVs, and the `space2` table views, resolved from the title's
             // descriptor tables; raw alignment biases go into user data.
             let mut promoted_srv_shifts = 0u32;
-            if !stage.promoted_cbvs.is_empty()
-                || !stage.promoted_srvs.is_empty()
-                || !stage.promoted_table_srvs.is_empty()
-                || !stage.promoted_table_uavs.is_empty()
             {
-                if !self.bind_promoted(list, compute, stage, &mut promoted_srv_shifts) {
-                    self.scratch.made = made;
-                    return false;
+                let _tjit = crate::tjit::scope(crate::tjit::BIND_PROMOTED);
+                if !stage.promoted_cbvs.is_empty()
+                    || !stage.promoted_srvs.is_empty()
+                    || !stage.promoted_table_srvs.is_empty()
+                    || !stage.promoted_table_uavs.is_empty()
+                {
+                    if !self.bind_promoted(list, compute, stage, &mut promoted_srv_shifts) {
+                        self.scratch.made = made;
+                        return false;
+                    }
                 }
             }
             // Title memory by address: what the shader finds it by.
-            let memory = if plan.memory {
-                // A shader that stores only through its views declares no copy of title memory
-                // by address written (every one was, each list: GBs a frame compared on the
-                // CPU).
-                let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
-                    self.scratch.made = made;
-                    once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    return false;
-                };
-                Some(ready)
-            } else {
-                None
+            let memory = {
+                let _tjit = crate::tjit::scope(crate::tjit::BIND_MEMORY);
+                if plan.memory {
+                    // A shader that stores only through its views declares no copy of title memory
+                    // by address written (every one was, each list: GBs a frame compared on the
+                    // CPU).
+                    let writes = writes && t.stores_by_address;
+                    let Some(ready) = self.memory_ready(list, compute, writes) else {
+                        self.scratch.made = made;
+                        once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                        return false;
+                    };
+                    Some(ready)
+                } else {
+                    None
+                }
             };
+            {
+            let _tjit = crate::tjit::scope(crate::tjit::BIND_CONSTANTS);
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [0u32; 64];
@@ -4063,9 +4273,12 @@ impl State {
                     self.scratch.values = v;
                 }
             }
+            }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
+            {
+            let _tjit = crate::tjit::scope(crate::tjit::BIND_ROOT_VIEWS);
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == larp_shader::emit::SLOT_MEMORY {
@@ -4159,6 +4372,9 @@ impl State {
                     unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
                 }
             }
+            }
+            {
+            let _tjit = crate::tjit::scope(crate::tjit::BIND_ROOT_UAVS);
             for &(slot, param) in &stage.root_uavs {
                 if crate::rt::is_positions_slot(slot) {
                     // Ours: the positions' pool, or the instance array of the top level bound
@@ -4206,6 +4422,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
+            }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5225,12 +5442,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        self.rayregen_water(list, p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.observe_rr_dispatch(p);
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -5270,12 +5485,12 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.water_filter(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         inc_dispatched();
-        self.rayregen_reflection(list, p);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6114,372 +6329,6 @@ impl State {
         }
     }
 
-    fn probe_view_words(
-        &self,
-        compute: bool,
-        slot: u8,
-        table_offset_dwords: u32,
-        byte_offset: u64,
-        count: usize,
-    ) -> Vec<u32> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return Vec::new();
-        };
-        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
-            return Vec::new();
-        };
-        let want = (count * 4) as u64;
-        let addr = match view {
-            View::Constant(addr, size) => {
-                if byte_offset + want > u64::from(size) {
-                    return Vec::new();
-                }
-                addr
-            }
-            View::Placed(_, resource, desc) => {
-                const BUFFER: u32 = 1;
-                let size = u64::from(resource[4]) | (u64::from(resource[5]) << 32);
-                if resource[0] != BUFFER || byte_offset + want > size {
-                    return Vec::new();
-                }
-                u64::from(desc[10]) | (u64::from(desc[11]) << 32)
-            }
-            _ => match crate::descriptor::host::buffer_range(&view) {
-                Some((addr, size)) if byte_offset + want <= size => addr,
-                _ => return Vec::new(),
-            },
-        };
-        let mut bytes = vec![0u8; count * 4];
-        if !addr.checked_add(byte_offset).is_some_and(|at| crate::host::read_into(at as *const u8, &mut bytes)) {
-            return Vec::new();
-        }
-        bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
-    }
-
-    fn resolve_table_resource(
-        &self,
-        compute: bool,
-        slot: u8,
-        offset_dwords: u32,
-    ) -> Option<usize> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return None;
-        };
-        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
-        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-        match view {
-            View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
-            _ => None,
-        }
-    }
-
-    fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::ready() && !crate::rayregen::asked() {
-            return;
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
-            if !words.is_empty() {
-                crate::rr::note_view(&words);
-            }
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some(resource) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
-        }
-    }
-
-    /// The host texture behind the SRV/UAV at `(table slot, dword)`, its title
-    /// resource and the view format the title's descriptor names, if any.
-    fn host_view_at(&self, compute: bool, slot: u8, dword: u32) -> Option<(ID3D12Resource, usize, Option<u32>)> {
-        let &Root::Table(table) = self.roots_ref(compute).get(usize::from(slot))? else {
-            return None;
-        };
-        let handle = table + u64::from(dword) * 4;
-        let view = crate::descriptor::view(handle)?;
-        let (r, format) = match view {
-            View::Shader(r, desc) => (r, desc.map(|d| d[0])),
-            View::Unordered(r, _, desc) => (r, desc.map(|d| d[0])),
-            _ => return None,
-        };
-        let texture = crate::resource::host_resource(r as This).cloned()?;
-        Some((texture, r, format))
-    }
-
-    /// Before the title's water reflection temporal resolve (`9a33a94e28209a2f`),
-    /// denoise the traced water reflection radiance (`t1[104]`) and write the
-    /// denoised result back into it (`LARP_RAYREGEN_WRITE` / F12 toggles).
-    fn rayregen_water(&mut self, list: &HostList, p: &HostPipeline) {
-        if !crate::rayregen::real::active() {
-            return;
-        }
-        let Some(stage) = p.stages.first() else { return };
-        if stage.shader.hash != "9a33a94e28209a2f" {
-            return;
-        }
-        let Some((traced, traced_title, _)) = self.host_view_at(true, 1, 104) else { return };
-        let Some((render, vectors_addr, jitter, _scale)) = crate::rayregen::upscaler_state() else { return };
-        let Some(vectors) = crate::resource::host_resource(vectors_addr as This).cloned() else { return };
-        let Some(depth_addr) = crate::rayregen::upscaler_depth_addr() else { return };
-        let Some(depth) = crate::resource::host_resource(depth_addr as This).cloned() else { return };
-        let Some(view) = crate::rr::view() else { return };
-        let skip = |why: &str| {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(why, "Ray Regeneration (custom): water denoiser skipped this dispatch");
-            }
-        };
-        // SAFETY: live host textures.
-        let desc = |t: &ID3D12Resource| unsafe { t.GetDesc() };
-        let d = desc(&traced);
-        let traced_ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-            && d.Width == u64::from(render[0])
-            && d.Height == render[1]
-            && d.DepthOrArraySize == 1
-            && d.MipLevels == 1
-            && d.SampleDesc.Count == 1
-            && d.Format.0 as u32 == 26
-            && d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-            && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
-        if !traced_ok {
-            skip("water traced radiance is not a render-sized writable R11G11B10 texture");
-            return;
-        }
-        let depth_format = {
-            let d = desc(&depth);
-            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width >= u64::from(render[0])
-                && d.Height >= render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1;
-            let host = d.Format.0 as u32;
-            let canonical = match host {
-                19..=22 => 21,
-                39..=41 => 41,
-                53 | 54 => 54,
-                _ => 0,
-            };
-            (ok && canonical != 0).then_some(canonical)
-        };
-        let Some(depth_format) = depth_format else {
-            skip("water depth texture has an unexpected format or size");
-            return;
-        };
-        let vectors_format = {
-            let d = desc(&vectors);
-            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width >= u64::from(render[0])
-                && d.Height >= render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1;
-            if ok {
-                match d.Format.0 as u32 {
-                    33 | 34 => Some(34),
-                    15 | 16 => Some(16),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-        let Some(vectors_format) = vectors_format else {
-            skip("water motion vector texture has an unexpected format or size");
-            return;
-        };
-        let input = crate::rayregen::real::FrameInput {
-            render,
-            radiance: &traced,
-            radiance_title: traced_title,
-            radiance_alt: None,
-            radiance_out: &traced,
-            radiance_out_title: traced_title,
-            depth: &depth,
-            depth_format,
-            vectors: &vectors,
-            vectors_format,
-            guides: None,
-            view,
-            jitter,
-            water: true,
-        };
-        list.keep(&traced);
-        list.keep(&depth);
-        list.keep(&vectors);
-        let _ = crate::rayregen::real::record_frame(list, &input);
-        // Our passes leave their own heap, root signature and pipeline; the title's
-        // bind that follows sets its own again.
-        self.after_foreign(list);
-    }
-
-    /// After the title's spatial filter (`ac0a990d1e4100f9`, the last pass
-    /// writing the filtered reflection radiance before `TemporalResolve2` reads it), run
-    /// our reflection denoiser on the title's raw reflection radiance and write
-    /// the denoised result over the filtered radiance.
-    fn rayregen_reflection(&mut self, list: &HostList, p: &HostPipeline) {
-        if !crate::rayregen::real::active() {
-            return;
-        }
-        let Some(stage) = p.stages.first() else { return };
-        let hash = stage.shader.hash.as_str();
-        if hash == "63381c3250b287fa" {
-            // Remember the second reflection radiance input (t1[120]) for the spatial filter.
-            if let Some((_tex, r, fmt)) = self.host_view_at(true, 1, 120) {
-                crate::rayregen::note_reflection_alt(r, fmt);
-            }
-            return;
-        }
-        if hash != "ac0a990d1e4100f9" {
-            return;
-        }
-        let Some((radiance, radiance_title, _)) = self.host_view_at(true, 1, 72) else { return };
-        let Some((radiance_out, radiance_out_title, _)) = self.host_view_at(true, 1, 80) else { return };
-        let Some((depth, _depth_title, depth_view)) = self.host_view_at(true, 0, 752) else { return };
-        let Some((render, vectors_addr, jitter, _scale)) = crate::rayregen::upscaler_state() else { return };
-        let Some(vectors) = crate::resource::host_resource(vectors_addr as This).cloned() else { return };
-        let alt = crate::rayregen::reflection_alt()
-            .and_then(|(r, _fmt)| crate::resource::host_resource(r as This).map(|t| (t.clone(), r)))
-            .filter(|(t, _)| {
-                // SAFETY: live host texture.
-                let d = unsafe { t.GetDesc() };
-                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                    && d.Width == u64::from(render[0])
-                    && d.Height == render[1]
-                    && d.DepthOrArraySize == 1
-                    && d.MipLevels == 1
-                    && d.SampleDesc.Count == 1
-                    && d.Format.0 as u32 == 26
-            });
-        let skip = |why: &str| {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(why, "Ray Regeneration (custom): real-frame denoiser skipped this dispatch");
-            }
-        };
-        // SAFETY: live host textures.
-        let desc = |t: &ID3D12Resource| unsafe { t.GetDesc() };
-        let radiance_ok = |t: &ID3D12Resource, write: bool| {
-            let d = desc(t);
-            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width == u64::from(render[0])
-                && d.Height == render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1
-                && d.Format.0 as u32 == 26
-                && if write {
-                    d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                } else {
-                    !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
-                }
-        };
-        if !radiance_ok(&radiance, false) || !radiance_ok(&radiance_out, true) {
-            skip("reflection radiance is not a render-sized R11G11B10 texture");
-            return;
-        }
-        let depth_format = {
-            let d = desc(&depth);
-            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width >= u64::from(render[0])
-                && d.Height >= render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1;
-            let host = d.Format.0 as u32;
-            let canonical = match host {
-                19..=22 => 21,
-                39..=41 => 41,
-                53 | 54 => 54,
-                _ => 0,
-            };
-            let allowed = |f: u32| matches!((host, f), (19..=22, 21) | (39..=41, 41) | (53 | 54, 54));
-            (ok && canonical != 0).then(|| depth_view.filter(|&f| allowed(f)).unwrap_or(canonical))
-        };
-        let Some(depth_format) = depth_format else {
-            skip("depth texture has an unexpected format or size");
-            return;
-        };
-        let vectors_format = {
-            let d = desc(&vectors);
-            let ok = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width >= u64::from(render[0])
-                && d.Height >= render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1;
-            if ok {
-                match d.Format.0 as u32 {
-                    33 | 34 => Some(34),
-                    15 | 16 => Some(16),
-                    _ => None,
-                }
-            } else {
-                None
-            }
-        };
-        let Some(vectors_format) = vectors_format else {
-            skip("motion vector texture has an unexpected format or size");
-            return;
-        };
-        let Some(guides) = crate::rr::gather(list, render, crate::rr::FFX_HDR, None) else { return };
-        // The conversion pass and ours leave the list with heap, root signature and
-        // pipeline of their own: the next title bind sets them again.
-        self.after_foreign(list);
-        let Some(view) = guides.view else { return };
-        let guide_ok = |t: &ID3D12Resource, format: u32| {
-            let d = desc(t);
-            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-                && d.Width >= u64::from(render[0])
-                && d.Height >= render[1]
-                && d.DepthOrArraySize == 1
-                && d.MipLevels == 1
-                && d.SampleDesc.Count == 1
-                && d.Format.0 as u32 == format
-        };
-        if !guide_ok(&guides.normals, 10)
-            || !guide_ok(&guides.specular, 10)
-            || guides.hit.as_ref().is_some_and(|h| !guide_ok(h, 54))
-        {
-            skip("guide textures have an unexpected format or size");
-            return;
-        }
-        let alt_ref = alt.as_ref().map(|(t, r)| (t, *r));
-        let input = crate::rayregen::real::FrameInput {
-            render,
-            radiance: &radiance,
-            radiance_title,
-            radiance_alt: alt_ref,
-            radiance_out: &radiance_out,
-            radiance_out_title,
-            depth: &depth,
-            depth_format,
-            vectors: &vectors,
-            vectors_format,
-            guides: Some(&guides),
-            view,
-            jitter,
-            water: false,
-        };
-        list.keep(&radiance);
-        if let Some((t, _)) = &alt {
-            list.keep(t);
-        }
-        list.keep(&radiance_out);
-        list.keep(&depth);
-        list.keep(&vectors);
-        list.keep(&guides.normals);
-        list.keep(&guides.specular);
-        if let Some(hit) = &guides.hit {
-            list.keep(hit);
-        }
-        let _ = crate::rayregen::real::record_frame(list, &input);
-    }
-
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -6688,6 +6537,7 @@ impl State {
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
+        let _tjit_setup = crate::tjit::scope(crate::tjit::STAGE_SETUP);
         let TableScratch { words, starts, selected, twins, viewed, kinds } = scratch;
         let Some((heap, host, heap_key, staged_here, list_id, live_serial)) = list_ctx else {
             if self.heaps[0] == 0 {
@@ -6714,7 +6564,9 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         let mut last_own_cache_key: Option<(usize, u64, usize)> = None;
+        drop(_tjit_setup);
         for table_plan in &plan.tables {
+            let _tjit_plan = crate::tjit::scope(crate::tjit::STAGE_PLAN);
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
                 continue;
@@ -6776,6 +6628,8 @@ impl State {
             // without calling `stand()`. Handles clean count changes, non-zero
             // `built.owed` with no stage overlap, and non-empty `built.bytes`
             // with no slot-bit overlap.
+            drop(_tjit_plan);
+            let _tjit_fast = crate::tjit::scope(crate::tjit::STAGE_FAST);
             let writes = match described {
                 Described::Persistent(i) => crate::tablefill::writes(i),
                 _ => 0,
@@ -6804,27 +6658,76 @@ impl State {
                             .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
                         && picks.iter().all(|&k| !built.owes(k))))
             {
-                let needs_byte_views = !built.bytes.is_empty()
-                    && (table_plan.every_slot
-                        || built.bytes.iter().any(|&k| {
-                            let idx = k as usize / 64;
-                            let bit = 1u64 << (k % 64);
-                            table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
-                                    || picks.contains(&k))
-                        }));
-                let cached_own = if cfg!(not(feature = "diagnostics"))
-                    && needs_byte_views
-                    && single_table_stage
-                    && picks.is_empty()
-                {
-                    let key = (built.chunk, built.offset, table_plan_ptr);
-                    self.own_table_cache.get(&key).copied()
-                } else {
-                    None
-                };
+                let picks_empty = picks.is_empty();
+                let named_ptr = table_plan.named_bits.as_ptr() as usize;
+                let named_len = table_plan.named_bits.len();
+                let slot_ptr = table_plan.slot_bits.as_ptr() as usize;
+                let slot_len = table_plan.slot_bits.len();
+                let mut needs_byte_views = false;
+                let mut cached_own = None;
+                let mut cache_hit = false;
+                if picks_empty && let Some(c) = built.table_fast {
+                    if c.table_plan == table_plan_ptr
+                        && c.named_ptr == named_ptr
+                        && c.named_len == named_len
+                        && c.slot_ptr == slot_ptr
+                        && c.slot_len == slot_len
+                        && c.every_slot == table_plan.every_slot
+                        && c.list == list_id
+                        && c.chunk == built.chunk
+                        && c.offset == built.offset
+                    {
+                        needs_byte_views = c.needs_byte_views;
+                        cached_own = c.cached_own;
+                        cache_hit = true;
+                        crate::tjit::table_cache_hit();
+                    }
+                }
+                if !cache_hit {
+                    if picks_empty {
+                        crate::tjit::table_cache_miss();
+                    }
+                    needs_byte_views = !built.bytes.is_empty()
+                        && (table_plan.every_slot
+                            || built.bytes.iter().any(|&k| {
+                                let idx = k as usize / 64;
+                                let bit = 1u64 << (k % 64);
+                                table_plan.slot_bits.get(idx).is_some_and(|w| w & bit != 0)
+                                    && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
+                                        || picks.contains(&k))
+                            }));
+                }
+                let chunk = built.chunk;
+                let offset = built.offset;
+                if !cache_hit {
+                    cached_own = if cfg!(not(feature = "diagnostics"))
+                        && needs_byte_views
+                        && single_table_stage
+                        && picks_empty
+                    {
+                        let key = (chunk, offset, table_plan_ptr);
+                        self.own_table_cache.get(&key).copied()
+                    } else {
+                        None
+                    };
+                }
                 if !needs_byte_views || cached_own.is_some() {
                     if let Some(built) = self.built_mut_opt(compute, at) {
+                        if !cache_hit && picks_empty {
+                            built.table_fast = Some(TableFastCache {
+                                table_plan: table_plan_ptr,
+                                named_ptr,
+                                named_len,
+                                slot_ptr,
+                                slot_len,
+                                every_slot: table_plan.every_slot,
+                                list: list_id,
+                                chunk,
+                                offset,
+                                needs_byte_views,
+                                cached_own,
+                            });
+                        }
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
                                 crate::tablefill::add(crate::tablefill::N::Emptied, 1);
@@ -6874,6 +6777,8 @@ impl State {
                     continue;
                 }
             }
+            drop(_tjit_fast);
+            let _tjit_slow = crate::tjit::scope(crate::tjit::STAGE_SLOW);
             // Only lock the persistent table's rewrite guard when we actually
             // fall through to `stand()` / `view_entry()` and read table memory.
             let _table = match described {
@@ -6986,6 +6891,7 @@ impl State {
             }
         }
         // A stage that reads no view table here still reads its view.
+        let _tjit_put = crate::tjit::scope(crate::tjit::STAGE_PUT);
         let lone = starts.is_empty();
         if lone {
             words.push(host.title_null());
@@ -7111,6 +7017,8 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
+        built.table_fast = None;
+        let _tjit_prep = crate::tjit::scope(crate::tjit::STAND_PREP);
         let writes = match described {
             Described::Persistent(i) => tablefill::writes(i),
             _ => 0,
@@ -7136,7 +7044,8 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
-            let from_before = std::mem::take(&mut built.prior)
+            let prior = std::mem::take(&mut built.prior);
+            let from_before_prior = prior
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -7144,6 +7053,73 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
+            // Trace-JIT V1.5 same-content reuse: when the previous list of
+            // this slot stands under the same layout/part/list/live/heap and
+            // every title record is identical to the record the list was
+            // built from, keep its words/entries without walking the entries.
+            let mut reused = false;
+            if from_before_prior && built.bytes.is_empty() {
+                let _tjit_reuse = crate::tjit::scope(crate::tjit::STAND_REUSE);
+                // SAFETY: the layout's slot count, title data.
+                let layout_count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+                if layout_count == built.count && !built.entries.is_empty() {
+                    let mut same = true;
+                    for i in 0..built.entries.len() {
+                        let e = built.entries[i];
+                        let k = e & tablefill::INDEX;
+                        if title(k).is_none() {
+                            same = false;
+                            break;
+                        }
+                        let carried = match Own::of(e) {
+                            Own::None => true,
+                            Own::Place => built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
+                            Own::View | Own::Refused => false,
+                        };
+                        if !carried {
+                            same = false;
+                            break;
+                        }
+                        let record = crate::descriptor::record_words(handle(k));
+                        if record != built.records[i] {
+                            same = false;
+                            break;
+                        }
+                    }
+                    if same {
+                        let buf_emptied = built.counts.buffers != now.buffers;
+                        let tex_emptied = built.counts.textures != now.textures;
+                        let opened = built.counts.objects != now.objects;
+                        if buf_emptied || tex_emptied || opened {
+                            for e in &mut built.entries {
+                                match Lasts::of(*e) {
+                                    Lasts::Buffers if buf_emptied => *e |= OWED,
+                                    Lasts::Textures if tex_emptied => *e |= OWED,
+                                    Lasts::Opening if opened => *e |= OWED,
+                                    _ => {}
+                                }
+                            }
+                            built.owe();
+                        }
+                        built.found.clear();
+                        (built.part, built.list, built.live, built.heap, built.writes) =
+                            (self.part, list.id(), self.live.serial(), heap_key, writes);
+                        (built.counts, built.count, built.layout, built.made) = (now, layout_count, layout, true);
+                        reused = true;
+                        crate::tjit::table_reuse_hit();
+                    } else {
+                        crate::tjit::table_reuse_miss();
+                    }
+                } else {
+                    crate::tjit::table_reuse_miss();
+                }
+            } else if from_before_prior {
+                crate::tjit::table_reuse_miss();
+            }
+            if reused {
+                drop(_tjit_prep);
+            } else {
+            let from_before = from_before_prior;
             built.made = false;
             std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
@@ -7184,6 +7160,17 @@ impl State {
             let mut ahead = [[0u64; 4]; 3];
             #[cfg(target_arch = "x86_64")]
             let mut ahead_ok = [false; 3];
+            drop(_tjit_prep);
+            let _tjit_loop = crate::tjit::scope(crate::tjit::STAND_LOOP);
+            let mut stat_entries = 0u64;
+            let mut stat_carried = 0u64;
+            let mut stat_found = 0u64;
+            let mut stat_list_entry = 0u64;
+            let mut stat_bytes_word = 0u64;
+            let mut stat_rec_same = 0u64;
+            let mut stat_rec_diff = 0u64;
+            let mut stat_shadow_hit = 0u64;
+            let mut stat_shadow_miss = 0u64;
             for i in 0..built.entries.len() {
                 #[cfg(target_arch = "x86_64")]
                 let prefetched = if stand_prefetch && ahead_ok[i % 3] {
@@ -7216,10 +7203,17 @@ impl State {
                 let record = prefetched.unwrap_or_else(|| title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k))));
                 #[cfg(not(target_arch = "x86_64"))]
                 let record = title.map_or([0; 4], |_| crate::descriptor::record_words(handle(k)));
+                stat_entries += 1;
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record != [0; 4] && built.records[i] == record).then(|| built.before[i]);
+                let rec_same = from_before && record != [0; 4] && built.records[i] == record;
+                if rec_same {
+                    stat_rec_same += 1;
+                } else {
+                    stat_rec_diff += 1;
+                }
+                let before = rec_same.then(|| built.before[i]);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&k);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -7243,6 +7237,7 @@ impl State {
                             built.bytes.push(k);
                         }
                         carried += 1;
+                        stat_carried += 1;
                         continue;
                     }
                     // A single slot of the list's own with a view of the
@@ -7254,24 +7249,81 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                stat_found += 1;
+                if crate::tjit::on() && record != [0; 4] {
+                    if crate::tjit::record_shadow_hit(record) {
+                        stat_shadow_hit += 1;
+                    } else {
+                        stat_shadow_miss += 1;
+                    }
+                    if crate::tjit::rec_cache_on()
+                        && let Some((entry, is_bytes)) =
+                            self.rec_cache_get(list, heap_key, entry_kind(e), reads.has(k), staged_here, record)
+                    {
+                        if is_bytes {
+                            built.bytes.push(k);
+                        }
+                        changed |= entry.word != built.words[k as usize];
+                        built.words[k as usize] = entry.word;
+                        built.at[k as usize] = i as u16 + 1;
+                        built.records[i] = record;
+                        built.entries[i] = walked(e, &entry);
+                        crate::tjit::rec_cache_hit();
+                        continue;
+                    }
+                    if crate::tjit::rec_cache_on() {
+                        crate::tjit::rec_cache_miss();
+                    }
+                }
                 let decoded = crate::descriptor::record_from_words(record);
                 let staged = match decoded.as_ref() {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
+                let mut is_bytes_entry = false;
                 let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
                     Some(word) => {
+                        stat_bytes_word += 1;
+                        is_bytes_entry = true;
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => self.list_entry(list, title, host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, Some(decoded))?,
+                    None => {
+                        stat_list_entry += 1;
+                        self.list_entry(list, title, host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, Some(decoded))?
+                    }
                 };
+                if crate::tjit::rec_cache_on() && record != [0; 4] && !entry.owed && entry.own != Own::None {
+                    self.rec_cache_put(
+                        list,
+                        heap_key,
+                        entry_kind(e),
+                        reads.has(k),
+                        staged_here,
+                        record,
+                        entry,
+                        is_bytes_entry,
+                    );
+                }
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
             }
+            crate::tjit::note_stand(
+                stat_entries,
+                stat_carried,
+                stat_found,
+                stat_list_entry,
+                stat_bytes_word,
+                stat_rec_same,
+                stat_rec_diff,
+                stat_shadow_hit,
+                stat_shadow_miss,
+            );
+            drop(_tjit_loop);
+            let _tjit_owe = crate::tjit::scope(crate::tjit::STAND_OWE_PUT);
             built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
@@ -7291,7 +7343,9 @@ impl State {
             // (The work owed by the carried entries this stage reads: below,
             // as a standing list's; not that of the entries found anew,
             // whose work this build did.)
+            }
         }
+        let _tjit_retaken = crate::tjit::scope(crate::tjit::STAND_RETAKEN);
         if built.counts.moved != now.moved {
             // Taken again by the function that built it: a word that changed
             // (a staged view's slot moved) is written with the rest anew, as
@@ -7330,6 +7384,8 @@ impl State {
             built.counts = now;
             return Some(());
         }
+        drop(_tjit_retaken);
+        let _tjit_counts = crate::tjit::scope(crate::tjit::STAND_COUNTS);
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
@@ -7356,6 +7412,8 @@ impl State {
             }
             built.counts = now;
         }
+        drop(_tjit_counts);
+        let _tjit_work = crate::tjit::scope(crate::tjit::STAND_WORK);
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
             built.found.clear();
@@ -7701,6 +7759,7 @@ impl State {
             drawstat::add(drawstat::CONSTANTS_OTHER_RECORD, u64::from(kind == ResourceType::Cbv));
         };
         if title.is_none() {
+            crate::tjit::note_list_path(12);
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
@@ -7726,6 +7785,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
+                crate::tjit::note_list_path(0);
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -7789,10 +7849,15 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
+                    crate::tjit::note_list_path(1);
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
-                Got::Direct(view) | Got::Other(view) => Some(view),
+                Got::Direct(view) | Got::Other(view) => {
+                    crate::tjit::note_list_path(2);
+                    Some(view)
+                }
                 Got::Refused(view) => {
+                    crate::tjit::note_list_path(3);
                     null_read(&view);
                     let index = match kept_as(Own::Refused) {
                         Some(index) => index,
@@ -7807,7 +7872,10 @@ impl State {
                     as_constants();
                     return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
-                Got::Gone => None,
+                Got::Gone => {
+                    crate::tjit::note_list_path(4);
+                    None
+                }
             },
             _ => {
                 let view = match (record.as_ref(), pre_record) {
@@ -7828,6 +7896,7 @@ impl State {
         if matches!(view, Some(View::Constant(..)))
             && let Some(word) = kept_as(Own::Place)
         {
+            crate::tjit::note_list_path(5);
             count(constant_kind);
             return constants(word);
         }
@@ -7841,6 +7910,7 @@ impl State {
                 count(constant_kind);
                 #[cfg(feature = "diagnostics")]
                 drawstat::add(drawstat::CONSTANTS_NULL, 1);
+                crate::tjit::note_list_path(6);
                 constants(index)
             }
             // A constant view: where its constants lie, for the shader's
@@ -7857,6 +7927,7 @@ impl State {
                         list.heap_constants(address, size, self.pipeline);
                         drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
                     }
+                    crate::tjit::note_list_path(7);
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset)) => {
@@ -7866,9 +7937,11 @@ impl State {
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
                     count(constant_kind);
                     count(constant_made_kind);
+                    crate::tjit::note_list_path(8);
                     constants(index)
                 }
                 None => {
+                    crate::tjit::note_list_path(9);
                     count(null_kind);
                     Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
                 }
@@ -7888,9 +7961,11 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
+                crate::tjit::note_list_path(10);
                 Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
+                crate::tjit::note_list_path(11);
                 once!("table entry: one its layout names holds no view, it is given the null slot");
                 count(null_kind);
                 Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
@@ -8648,9 +8723,6 @@ impl State {
             };
             self.last_sig = (sig_kind, sig_stride, Some(CachedSig(sig)));
         }
-        if exec_kind == DISPATCH {
-            self.rayregen_water(list, p);
-        }
         let ran = match exec_kind {
             DRAW | INDEXED => self.prepare_with(list, p, exec_kind == INDEXED),
             MESH => self.prepare_with(list, p, false),
@@ -8660,9 +8732,6 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
-        }
-        if exec_kind == DISPATCH {
-            self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
         if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
@@ -8729,8 +8798,10 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            if water.is_some() {
+                self.water_filter(list, p);
+            }
             inc_dispatched();
-            self.rayregen_reflection(list, p);
         } else {
             inc_drawn();
         }

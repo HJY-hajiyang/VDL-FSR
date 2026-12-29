@@ -42,11 +42,25 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
-    /// DLSS Ray Reconstruction: 0 off, 1 on.
-    RayReconstruction,
     /// Full-detail reflections at every quality level (`larp_hle::settings::full_reflections`):
     /// 0 off, 1 on.
     FullReflections,
+    /// Smooth reflection shadows (`larp_shader::emit::hit_sun`): 0 off, 1 on.
+    SmoothReflectionShadows,
+    /// High-resolution reflection shadows (`larp_shader::emit::hit_sun`): 0 off, 1 on.
+    SharpReflectionShadows,
+    /// Sharp sun shadows (`larp_gpu::sun_rays`, `larp_shader::emit::sun_rays`): 0 off, 1 on.
+    SharpSunShadows,
+    /// Clean detail changes: 0 off, 1 on.
+    CleanDetailChanges,
+    /// Water reflection filter (`larp_gpu::water_filter`): 0 off, 1 on.
+    WaterFilter,
+    /// Stronger water reflections (`larp_gpu::water_filter`): 0 off, 1 on.
+    StrongerWater,
+    /// Colour filter (`larp_gpu::colour`): 0 off, 1 on.
+    ColourFilter,
+    /// Detailed clouds (`larp_shader::emit::cloud_detail`): 0 off, 1 on.
+    DetailedClouds,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -103,8 +117,15 @@ impl Target {
             Target::Upscaler => Some("FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction => Some("off"),
             Target::FullReflections => Some("off"),
+            Target::SmoothReflectionShadows => Some("off"),
+            Target::SharpReflectionShadows => Some("off"),
+            Target::SharpSunShadows => Some("off"),
+            Target::CleanDetailChanges => Some("off"),
+            Target::WaterFilter => Some("standard"),
+            Target::StrongerWater => Some("off"),
+            Target::ColourFilter => Some("off"),
+            Target::DetailedClouds => Some("off"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
             Target::FrameGeneration => Some("off"),
@@ -133,8 +154,15 @@ impl Target {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
-            | Target::RayReconstruction
             | Target::FullReflections
+            | Target::SmoothReflectionShadows
+            | Target::SharpReflectionShadows
+            | Target::SharpSunShadows
+            | Target::CleanDetailChanges
+            | Target::WaterFilter
+            | Target::StrongerWater
+            | Target::ColourFilter
+            | Target::DetailedClouds
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -594,6 +622,86 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("the title's quality table is changed at the start"),
         env: Some("LARP_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "smooth_reflection_shadows",
+        page: Page::Picture,
+        label: "Smooth reflection shadows",
+        about: "Smoother shadow edges in reflections, at a slightly lower frame rate.",
+        target: Target::SmoothReflectionShadows,
+        choices: SWITCH,
+        when: When::Start("hit shading programs are translated with it once, at start"),
+        env: Some("LARP_SMOOTH_REFLECTION_SHADOWS"),
+    },
+    Setting {
+        key: "sharp_reflection_shadows",
+        page: Page::Picture,
+        label: "High-resolution reflection shadows",
+        about: "Sharper shadows in reflections, at a slightly lower frame rate. Requires Full-detail reflections to be on.",
+        target: Target::SharpReflectionShadows,
+        choices: SWITCH,
+        when: When::Start("hit shading programs are translated with it once, at start"),
+        env: Some("LARP_SHARP_REFLECTION_SHADOWS"),
+    },
+    Setting {
+        key: "sharp_sun_shadows",
+        page: Page::Picture,
+        label: "Sharp sun shadows",
+        about: "Shows fine detail such as single leaves in sun shadows, at a lower frame rate.",
+        target: Target::SharpSunShadows,
+        choices: SWITCH,
+        when: When::Start("the sun's shadow trace programs are replaced once, at start"),
+        env: Some("LARP_SHARP_SUN_SHADOWS"),
+    },
+    Setting {
+        key: "clean_detail_changes",
+        page: Page::Picture,
+        label: "Clean detail changes",
+        about: "Shows no dots on buildings and objects while they change detail: a level of detail is drawn whole from half of its pixels on, and not drawn before.",
+        target: Target::CleanDetailChanges,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_CLEAN_DETAIL_CHANGES"),
+    },
+    Setting {
+        key: "water_filter",
+        page: Page::Picture,
+        label: "Water filter",
+        about: "Calms the grain in water reflections, most of all in water far away. Light averages less: sharper far water, a little more grain.",
+        target: Target::WaterFilter,
+        choices: &[c("off", 0.0), c("light", 1.0), c("standard", 2.0)],
+        when: When::Now,
+        env: Some("LARP_WATER_FILTER"),
+    },
+    Setting {
+        key: "stronger_water",
+        page: Page::Picture,
+        label: "Stronger water reflections",
+        about: "Makes reflections in water brighter. Requires Water filter to be on.",
+        target: Target::StrongerWater,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_STRONGER_WATER"),
+    },
+    Setting {
+        key: "colour_filter",
+        page: Page::Picture,
+        label: "Colour filter",
+        about: "Natural-light colour correction: takes the warm yellow-green tint out of the scene, lifting muted colours more than vivid ones, with a gentle contrast curve that keeps black, middle grey and white in place. Applied to the upscaled scene, not the UI.",
+        target: Target::ColourFilter,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_COLOUR_FILTER"),
+    },
+    Setting {
+        key: "detailed_clouds",
+        page: Page::Picture,
+        label: "Detailed clouds",
+        about: "Clouds with finer shapes: the title's third noise octave is made stronger and a finer one follows it, both fading out with distance where they would be smaller than a pixel.",
+        target: Target::DetailedClouds,
+        choices: SWITCH,
+        when: When::Start("cloud programs are translated with it once, at start"),
+        env: Some("LARP_DETAILED_CLOUDS"),
     },
     Setting {
         key: "depth_of_field",

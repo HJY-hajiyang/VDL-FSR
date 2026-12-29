@@ -435,6 +435,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 _ => crate::dlss::input_resource(list, named[i]),
             })
             .collect();
+        // Colour filter: FSR writes into our scratch, then our pass grades
+        // the picture into the title's output.
+        let colour_src = if crate::colour::enabled() { host[OUTPUT].and_then(crate::colour::target) } else { None };
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
@@ -455,6 +458,9 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             for (i, resource) in d.resources.iter_mut().enumerate() {
                 let stated = if moved.iter().any(|m| m.0 == i) { needs(i) } else { title.resources[i].state };
                 *resource = match host[i] {
+                    Some(_) if i == OUTPUT && colour_src.is_some() => {
+                        ffx::resource(colour_src.as_ref().unwrap(), ffx::STATE_UNORDERED_ACCESS)
+                    }
                     Some(h) => ffx::resource(h, stated),
                     None => ffx::Resource::NONE,
                 };
@@ -488,6 +494,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         if result != ffx::OK {
             once_failed("dispatching", result);
             return;
+        }
+        // Grade the upscaler's picture into the title's output.
+        if let Some(src) = &colour_src {
+            if let Some(out) = host[OUTPUT] {
+                let from = legacy_state(title.resources[OUTPUT].state);
+                crate::colour::record(list, state, src, out, named[OUTPUT] as usize, from);
+            }
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;

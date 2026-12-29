@@ -162,6 +162,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose the generator.') }
     if (state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
   }
+  if (key === 'stronger_water' && settingValue('water_filter') === 'off') {
+    return { disabled: true, offHint: t('Turn on Water filter to use this.') }
+  }
+  if (key === 'sharp_reflection_shadows' && settingValue('full_reflections') !== 'on') {
+    return { disabled: true, offHint: t('Turn on Full-detail reflections to use this.') }
+  }
   return { disabled: false }
 }
 

@@ -180,6 +180,25 @@ pub fn full_reflections() -> bool {
 
 static FULL_REFLECTIONS: AtomicBool = AtomicBool::new(false);
 
+/// Whether high-resolution reflection shadows are on and have full reflections
+/// to be in (`sharp_reflection_shadows`, `LARP_SHARP_REFLECTION_SHADOWS`):
+/// the game hook that keeps shadows that only appear in reflections is placed
+/// for it at the start.
+pub fn sharp_reflection_shadows() -> bool {
+    SHARP_REFLECTION_SHADOWS.load(Ordering::Relaxed)
+}
+
+static SHARP_REFLECTION_SHADOWS: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sun's shadows are traced with a ray for every pixel
+/// (`sharp_sun_shadows`, `LARP_SHARP_SUN_SHADOWS`): the shipped full-res trace
+/// programs are loaded from `shaders.rpf` at the start.
+pub fn sharp_sun_shadows() -> bool {
+    SHARP_SUN_SHADOWS.load(Ordering::Relaxed)
+}
+
+static SHARP_SUN_SHADOWS: AtomicBool = AtomicBool::new(false);
+
 // The menu writes only the choice. The weather thread owns all game memory changes.
 static RAIN_FIX: AtomicU8 = AtomicU8::new(0);
 static RAIN_HOOK: AtomicBool = AtomicBool::new(false);
@@ -334,13 +353,19 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::RayReconstruction | Target::FullReflections | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::FullReflections | Target::SmoothReflectionShadows | Target::SharpReflectionShadows | Target::SharpSunShadows | Target::CleanDetailChanges | Target::StrongerWater | Target::ColourFilter | Target::DetailedClouds | Target::ScreenEffect(_) | Target::Hdr => {
             match text.trim().to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
                 _ => None,
             }
         }
+        Target::WaterFilter => match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(0.0),
+            "1" | "light" => Some(1.0),
+            "2" | "standard" | "on" | "true" | "yes" => Some(2.0),
+            _ => None,
+        },
         Target::DisplayMode => match text.trim().to_ascii_lowercase().as_str() {
             "windowed" | "window" | "0" => Some(0.0),
             "borderless" | "borderless-fullscreen" | "borderless_fullscreen" | "fullscreen" | "exclusive" | "1" => {
@@ -391,8 +416,27 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.2)),
-        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::FullReflections => FULL_REFLECTIONS.store(value == Some(1.0), Ordering::Relaxed),
+        // Read once, at the first translation.
+        Target::SmoothReflectionShadows => {
+            larp_gpu::shader_cache::ask_smooth_reflection_shadows(value.is_some_and(|v| v != 0.0))
+        }
+        Target::SharpReflectionShadows => {
+            let on = value.is_some_and(|v| v != 0.0) && full_reflections();
+            SHARP_REFLECTION_SHADOWS.store(on, Ordering::Relaxed);
+            larp_gpu::shader_cache::ask_sharp_reflection_shadows(on);
+        }
+        Target::SharpSunShadows => {
+            SHARP_SUN_SHADOWS.store(value.is_some_and(|v| v != 0.0), Ordering::Relaxed)
+        }
+        Target::CleanDetailChanges => larp_gpu::ask_clean_detail_changes(value.is_some_and(|v| v != 0.0)),
+        Target::WaterFilter => larp_gpu::water_filter::ask_mode(value.map_or(2, |v| if v < 0.5 { 0 } else if v < 1.5 { 1 } else { 2 })),
+        Target::StrongerWater => {
+            larp_gpu::water_filter::ask_stronger(value.is_some_and(|v| v != 0.0) && larp_gpu::water_filter::enabled())
+        }
+        Target::ColourFilter => larp_gpu::colour::ask(value.is_some_and(|v| v != 0.0)),
+        // Read once, at the first translation.
+        Target::DetailedClouds => larp_gpu::shader_cache::ask_detailed_clouds(value.is_some_and(|v| v != 0.0)),
         Target::RainFix => RAIN_FIX.store(value.map_or(0, |v| if v == 0.0 { 1 } else { 2 }), Ordering::Relaxed),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
@@ -845,8 +889,15 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
-            | Target::RayReconstruction
             | Target::FullReflections
+            | Target::SmoothReflectionShadows
+            | Target::SharpReflectionShadows
+            | Target::SharpSunShadows
+            | Target::CleanDetailChanges
+            | Target::WaterFilter
+            | Target::StrongerWater
+            | Target::ColourFilter
+            | Target::DetailedClouds
             | Target::RainFix
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -887,8 +938,15 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::Upscaler
             | Target::Sharpening
-            | Target::RayReconstruction
             | Target::FullReflections
+            | Target::SmoothReflectionShadows
+            | Target::SharpReflectionShadows
+            | Target::SharpSunShadows
+            | Target::CleanDetailChanges
+            | Target::WaterFilter
+            | Target::StrongerWater
+            | Target::ColourFilter
+            | Target::DetailedClouds
             | Target::RainFix
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -1672,49 +1730,6 @@ mod tests {
         save(&path, None, actual).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual);
         fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn ray_reconstruction_changes_live_and_saves_from_picture_menu() {
-        let def = SETTINGS.iter().find(|setting| setting.target == Target::RayReconstruction).unwrap();
-        let path = std::env::temp_dir().join(format!("larp-rr-menu-{}.ini", std::process::id()));
-        let contents = "[picture]\nray_reconstruction = off\n";
-        let off = parse(def, "off").unwrap();
-        let on = parse(def, "on").unwrap();
-        *state() = Some(State {
-            path: path.clone(),
-            file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
-            menu: menu::Menu::default(),
-            manager: None,
-            live: false,
-            applied: false,
-        });
-        ours(def.target, Some(0.0));
-
-        let press = |action| {
-            assert!(input(action, true));
-            input(0, false);
-        };
-        press(TOGGLE);
-        press(CONFIRM);
-        press(RIGHT);
-        press(CONFIRM);
-        assert!(larp_gpu::rr::asked());
-        assert_eq!(state().as_ref().unwrap().opts[0].running, on);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = on"));
-
-        press(CONFIRM);
-        press(LEFT);
-        press(CONFIRM);
-        assert!(!larp_gpu::rr::asked());
-        assert_eq!(state().as_ref().unwrap().opts[0].running, off);
-        assert!(std::fs::read_to_string(&path).unwrap().contains("ray_reconstruction = off"));
-
-        press(TOGGLE);
-        *state() = None;
-        larp_gpu::rr::ask(None);
-        std::fs::remove_file(path).unwrap();
     }
 
 }

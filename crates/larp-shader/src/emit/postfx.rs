@@ -479,7 +479,7 @@ fn heat_haze_patch(native: &NativeProgram) -> Option<(usize, u32)> {
 /// Whether a code rule by hash applies to `native` on this host
 /// ([`super::by_hash`]): such a program is left as it is, as the rule is
 /// keyed by the code as stored, which a strip would change.
-fn ruled(native: &NativeProgram) -> bool {
+pub(super) fn ruled(native: &NativeProgram) -> bool {
     super::by_hash::code_rules(&native.code).next().is_some()
 }
 

@@ -224,10 +224,35 @@ function renderQuickGraphicsInner(): string {
     ${row(t('Frame generation'), '',
       renderSegmentedHtml('setting', 'frame_generation', fg, frameGenerationOptions()) + generatorSelect(generatorDisabled))}
     ${row(t('FPS cap'), '', renderSegmentedHtml('setting', 'frame_rate', settingValue('frame_rate'), segmentedTitleControls.frame_rate))}
-    ${row(t('Full-detail reflections'), t("Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time."),
-      renderSegmentedHtml('setting', 'full_reflections', settingValue('full_reflections'), segmentedTitleControls.full_reflections))}
     ${state.nrSupported ? row(nrLabelHtml(), t(NR_HINT), nrToggleHtml(),
       state.nrDepsReady ? '' : `<small class="quick-warn">${esc(nrDepsWarning())}</small>`, true) : ''}
+  </div>`
+}
+
+function renderQuickQualityInner(): string {
+  const row = (label: string, hint: string, control: string): string => `
+    <div class="quick-item">
+      <div class="quick-copy">
+        <span class="quick-label">${esc(label)}</span>
+        ${hint ? `<small class="quick-hint">${esc(hint)}</small>` : ''}
+      </div>
+      <div class="quick-pair">${control}</div>
+    </div>`
+  const feature = (key: string, label: string, hint: string): string => {
+    const dim = getFieldDimState(key)
+    return row(t(label), dim.disabled && dim.offHint ? dim.offHint : t(hint),
+      renderSegmentedHtml('setting', key, settingValue(key), segmentedTitleControls[key], dim.disabled))
+  }
+  return `<div class="quick-grid">
+    ${row(t('Full-detail reflections'), t("Traces ray-traced reflections at full detail at every quality level, as the title's Ultra does. Costs GPU time."),
+      renderSegmentedHtml('setting', 'full_reflections', settingValue('full_reflections'), segmentedTitleControls.full_reflections))}
+    ${feature('smooth_reflection_shadows', 'Smooth reflection shadows', 'Smoother shadow edges in reflections, at a slightly lower frame rate.')}
+    ${feature('sharp_reflection_shadows', 'High-resolution reflection shadows', 'Sharper shadows in reflections, at a slightly lower frame rate. Requires Full-detail reflections to be on.')}
+    ${feature('sharp_sun_shadows', 'Sharp sun shadows', 'Shows fine detail such as single leaves in sun shadows, at a lower frame rate.')}
+    ${feature('water_filter', 'Water filter', 'Calms the grain in water reflections, most of all in water far away. Light averages less: sharper far water, a little more grain. Recommended: Light.')}
+    ${feature('stronger_water', 'Stronger water reflections', 'Makes reflections in water brighter. Requires Water filter to be on.')}
+    ${feature('colour_filter', 'Colour filter', 'Natural-light colour correction: takes the warm yellow-green tint out of the scene, lifting muted colours more than vivid ones, with a gentle contrast curve that keeps black, middle grey and white in place. Applied to the upscaled scene, not the UI.')}
+    ${feature('detailed_clouds', 'Detailed clouds', "Clouds with finer shapes: the title's third noise octave is made stronger and a finer one follows it, both fading out with distance where they would be smaller than a pixel.")}
   </div>`
 }
 
@@ -236,6 +261,8 @@ function updateQuickGraphics(): void {
   if (hero && state.ready) hero.innerHTML = renderHero()
   const host = el('quick-graphics-body')
   if (host) replaceContent(host, renderQuickGraphicsInner())
+  const quality = el('quick-quality-body')
+  if (quality) replaceContent(quality, renderQuickQualityInner())
   views.updateChrome()
 }
 
@@ -247,9 +274,8 @@ function fsrLabel(): string {
 }
 
 function renderHero(): string {
-  const title = tx('Credits:')
   const sub = tx('Upscaling notes: RX 9000 uses FSR4 FP8 by default; RX 6000/7000 and older use FSR4 INT8 when supported, otherwise FSR3.')
-  return `<section class="hero-card" aria-labelledby="hero-title">
+  return `<section class="hero-card" aria-label="VDL-FSR">
     <div class="hero-compact">
     <div class="hero-compact-top">
       <span class="hero-kicker">${icons.brand}<span>AMD Radeon · ${esc(fsrLabel())}</span></span>
@@ -258,12 +284,6 @@ function renderHero(): string {
         <span>${tx('Builder:')} <b>hajiyang</b></span>
         <button type="button" class="hero-link" data-external-url="https://github.com/HJY-hajiyang/VDL-FSR">VDL-FSR</button>
       </span>
-    </div>
-    <div class="hero-compact-row">
-      <h2 class="hero-title hero-title-sm" id="hero-title">${title}</h2>
-      <button type="button" class="hero-link" data-external-url="https://github.com/skuza-oss/vodka">${tx('Upstream vodka')}</button>
-      <button type="button" class="hero-link" data-external-url="https://github.com/VGLALALA/vodka-rdna/releases">${tx('Upstream vodka-rdna')}</button>
-      <button type="button" class="hero-link" data-external-url="https://github.com/3zwr1/AMD-NR---OptiScaler">${tx('AMD-NR')}</button>
     </div>
     <p class="hero-note">${sub}</p>
     </div>
@@ -313,6 +333,12 @@ function renderPlay(): string {
           <span id="settings-sync-pill" class="sync-pill" role="status" hidden></span>
         </div>
         <div id="quick-graphics-body">${renderQuickGraphicsInner()}</div>
+      </section>
+      <section class="quick-card" aria-label="${tx('Quick - Quality enhancements')}">
+        <div class="section-head">
+          <h2 class="section-title">${tx('Quick - Quality enhancements')}</h2>
+        </div>
+        <div id="quick-quality-body">${renderQuickQualityInner()}</div>
       </section>` : ''}
 
       ${ready ? `<section class="hint-cards" aria-label="${tx('Tips')}">

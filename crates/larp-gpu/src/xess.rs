@@ -537,10 +537,18 @@ pub(crate) fn dispatch(
     let reactive = crate::dlss::input_resource(list, d.reactive);
     let hdr = ctx.flags & FFX_HDR != 0;
     let sharpen_src = crate::sharpen::prepare_dlss_target(output.as_raw(), hdr);
-    let xess_out = sharpen_src.as_ref().map_or(output.as_raw(), |(r, _, _)| {
+    let colour_src = crate::colour::target(output);
+    if let Some(src) = &colour_src {
+        list.keep(src);
+    }
+    let xess_out = if let Some((r, _, _)) = &sharpen_src {
         list.keep(r);
         r.as_raw()
-    });
+    } else if let Some(r) = &colour_src {
+        r.as_raw()
+    } else {
+        output.as_raw()
+    };
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     let flags = match s.initialised {
         Some(flags) => flags,
@@ -652,7 +660,11 @@ pub(crate) fn dispatch(
         return Err(());
     }
     if let Some((src, strength, mode)) = sharpen_src {
-        crate::sharpen::record_from(list, state, &src, output.as_raw(), hdr, strength, mode);
+        let sharpen_target = colour_src.as_ref().map_or(output.as_raw(), |c| c.as_raw());
+        crate::sharpen::record_from(list, state, &src, sharpen_target, hdr, strength, mode);
+    }
+    if let Some(src) = &colour_src {
+        crate::colour::record_upscaled(list, state, src, output);
     }
     runtime.state.lock().unwrap_or_else(|e| e.into_inner()).evaluated = true;
     EVALUATED.fetch_add(1, Relaxed);

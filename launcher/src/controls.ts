@@ -377,7 +377,7 @@ export const postfxFields: string[] = [
 export const cameraFields: string[] = ['first_person', 'first_person_fov']
 
 /** World detail & population: lower to cut CPU load in the city (applied live). */
-export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'rain_fix', 'weatherFix', 'draw_scale', 'crowd_density', 'traffic_density', 'full_reflections']
+export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'rain_fix', 'weatherFix', 'draw_scale', 'crowd_density', 'traffic_density', 'full_reflections', 'smooth_reflection_shadows', 'sharp_reflection_shadows', 'sharp_sun_shadows', 'water_filter', 'stronger_water', 'colour_filter', 'detailed_clouds']
 
 /** Dedicated Upscaling & Frame Gen tab fields. */
 export const upscalingTabFields: string[] = [
@@ -506,6 +506,35 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   full_reflections: [
     { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  smooth_reflection_shadows: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  sharp_reflection_shadows: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  sharp_sun_shadows: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  water_filter: [
+    { value: 'default', label: 'Standard', matches: ['default', 'standard', 'on'] },
+    { value: 'light', label: 'Light' },
+    { value: 'off', label: 'Off' },
+  ],
+  stronger_water: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  colour_filter: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
+  ],
+  detailed_clouds: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
     { value: 'on', label: 'On' },
   ],
   taa: [

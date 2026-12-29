@@ -74,7 +74,7 @@ function currentSetting(key: string): string {
 
 function launchValue(key: 'weatherFix' | 'asyncCompute' | 'rtUltra') {
   const launch = state.config?.launch as unknown as Record<string, unknown> | undefined
-  if (key === 'weatherFix') return (launch?.weatherFix as boolean | undefined) ?? false
+  if (key === 'weatherFix') return (launch?.weatherFix as boolean | undefined) ?? true
   if (key === 'asyncCompute') return (launch?.asyncCompute as boolean | undefined) ?? true
   return (launch?.rtUltra as string | undefined) ?? 'off'
 }

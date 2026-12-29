@@ -60,7 +60,14 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 const CHUNK: usize = 384;
 
 fn chunk() -> usize {
-    CHUNK
+    static C: OnceLock<usize> = OnceLock::new();
+    *C.get_or_init(|| {
+        std::env::var("LARP_THIN_CHUNK")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= 64)
+            .unwrap_or(CHUNK)
+    })
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -194,6 +201,58 @@ pub(super) struct Front {
     unrecorded: Vec<Vec<u8>>,
 }
 
+/// Whether the per-call recording hooks are timed (`LARP_HITCH_HOOKS=1`): off
+/// by default, since two `Instant::now()` per title call add up over the many
+/// thousands of calls a frame.
+fn hooks_timing_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_HITCH_HOOKS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes")
+        )
+    })
+}
+
+/// Time a title thread spends in the per-call recording hooks (`put`/`put_with`),
+/// reported as `hooks_ms` in the hitch line and `hooks` in the 5s breakdown: a
+/// frame whose phases are all near zero may show here.
+struct HookTime(Option<std::time::Instant>);
+impl HookTime {
+    #[inline]
+    fn start() -> Self {
+        HookTime(hooks_timing_on().then(std::time::Instant::now))
+    }
+}
+impl Drop for HookTime {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(t) = self.0 {
+            crate::host::note_hitch_us(crate::host::HITCH_TITLE_HOOKS, t.elapsed().as_micros() as u64);
+        }
+    }
+}
+
+thread_local! {
+    /// Recording-hook calls this thread made since the last flush (a count,
+    /// not microseconds): how many `put`/`put_with` calls a frame costs.
+    static HOOK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_hook_call() {
+    HOOK_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+/// Hands this thread's hook-call count to the hitch counters.
+#[inline]
+fn flush_hook_calls() {
+    let n = HOOK_CALLS.with(|c| c.replace(0));
+    if n != 0 {
+        crate::host::note_hitch_us(crate::host::HITCH_HOOK_CALLS, n);
+    }
+}
+
 impl Drop for Front {
     fn drop(&mut self) {
         self.leave();
@@ -233,6 +292,7 @@ impl Front {
         if !refs.is_empty() {
             release_refs(refs);
         }
+        flush_hook_calls();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -249,35 +309,47 @@ impl Front {
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
+        let _t = HookTime::start();
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        count_hook_call();
+        let full = {
+            let words = &mut self.words;
+            words.push(op | (args.len() as u64) << 16);
+            words.extend_from_slice(args);
+            words.len() >= chunk()
+        };
+        if full {
             self.hand_over();
         }
     }
 
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
+        let _t = HookTime::start();
         if self.closed || self.recording.is_none() {
             return;
         }
-        let at = self.words.len();
-        self.words.push(0);
-        self.words.extend_from_slice(args);
-        for blob in blobs {
-            let from = self.words.len();
-            self.words.resize(from + blob.len().div_ceil(8), 0);
-            // SAFETY: the words just made hold the bytes; plain data.
-            unsafe {
-                std::ptr::copy_nonoverlapping(blob.as_ptr(), self.words.as_mut_ptr().add(from).cast(), blob.len())
-            };
-        }
-        let len = (self.words.len() - at - 1) as u64;
-        self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        count_hook_call();
+        let full = {
+            let words = &mut self.words;
+            let at = words.len();
+            words.push(0);
+            words.extend_from_slice(args);
+            for blob in blobs {
+                let from = words.len();
+                words.resize(from + blob.len().div_ceil(8), 0);
+                // SAFETY: the words just made hold the bytes; plain data.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(blob.as_ptr(), words.as_mut_ptr().add(from).cast(), blob.len())
+                };
+            }
+            let len = (words.len() - at - 1) as u64;
+            words[at] = op | len << 16;
+            words.len() >= chunk()
+        };
+        if full {
             self.hand_over();
         }
     }
@@ -287,6 +359,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
+        flush_hook_calls();
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         let refs = std::mem::take(&mut self.refs);
@@ -1467,6 +1540,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // Drain all remaining incomplete recordings: prefer stealing any
         // queued item in this batch over sleeping on an in-flight item.
         let wait_started = std::time::Instant::now();
+        let mut logged = false;
         loop {
             for rec in &pending {
                 if rec.done() {
@@ -1476,6 +1550,40 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             pending.retain(|r| !r.done());
             if pending.is_empty() {
                 break;
+            }
+            if !logged && wait_started.elapsed() >= std::time::Duration::from_millis(20) {
+                logged = true;
+                let ready_len = held(&READY).len();
+                let recs: Vec<String> = pending
+                    .iter()
+                    .map(|rec| {
+                        let owner = rec.owner.load(Acquire);
+                        let who = match unpack_owner(owner) {
+                            Some((i, _)) => format!("larp-list-{i}"),
+                            None => {
+                                if owner == 0 {
+                                    "none".to_string()
+                                } else {
+                                    format!("title({owner:#x})")
+                                }
+                            }
+                        };
+                        format!(
+                            "words={} chunks={}/{} owner={}",
+                            rec.remaining_work(),
+                            rec.translated.load(Relaxed),
+                            rec.handed.load(Relaxed),
+                            who
+                        )
+                    })
+                    .collect();
+                tracing::info!(
+                    waited_ms = format_args!("{:.1}", wait_started.elapsed().as_secs_f64() * 1e3),
+                    pending = pending.len(),
+                    ready = ready_len,
+                    recordings = %recs.join(" | "),
+                    "deferred lists: a submission waited for its recordings"
+                );
             }
             let claimed = {
                 let mut ready = held(&READY);

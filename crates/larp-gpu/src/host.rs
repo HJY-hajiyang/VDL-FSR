@@ -1685,7 +1685,13 @@ pub(crate) const HITCH_TEX_MAKE: usize = 10;
 pub(crate) const HITCH_TEX_COUNT: usize = 11;
 /// Wait added by the adaptive flip pacer (`crate::frame::framepace`).
 pub(crate) const HITCH_ADAPTIVE_WAIT: usize = 12;
-const HITCH_SLOTS: usize = HITCH_ADAPTIVE_WAIT + 1;
+/// Time the title's threads spend in our per-call hooks (thin recording
+/// `put`/`hand_over`, heapfeed `written`): not part of any submission phase,
+/// so a frame interval with all phases near zero may show here.
+pub(crate) const HITCH_TITLE_HOOKS: usize = 13;
+/// Recording-hook calls this frame (a count, not microseconds).
+pub(crate) const HITCH_HOOK_CALLS: usize = 14;
+const HITCH_SLOTS: usize = HITCH_HOOK_CALLS + 1;
 static HITCH_US: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_SUM: [std::sync::atomic::AtomicU64; HITCH_SLOTS] = [const { std::sync::atomic::AtomicU64::new(0) }; HITCH_SLOTS];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -6570,6 +6576,7 @@ fn lander() {
         };
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Land);
         for (at, lists, order) in landed {
+            let _tjit = crate::tjit::scope(crate::tjit::LAND_RECYCLE);
             crate::list::recycle(lists, &order);
             LAND_STATS[1].fetch_max(at.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -7613,6 +7620,7 @@ impl Host {
         tail: Option<&HostList>,
         lists: &mut Vec<Option<ID3D12CommandList>>,
     ) -> bool {
+        let _tjit = crate::tjit::scope(crate::tjit::PRELUDE_FLUSH);
         if prelude.is_empty() {
             return false;
         }
@@ -7735,6 +7743,7 @@ impl Host {
     /// orders a CPU write into it against that.
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_send");
+        let _tjit = crate::tjit::scope(crate::tjit::SMALL_SEND);
         if crate::ownedslab::zeros_waiting() {
             self.flush_slab_zeros(number);
         }
@@ -7914,6 +7923,7 @@ impl Host {
     /// queue dependencies. Keep the ordering of the two drains even when one
     /// scatters on graphics and the other uploads on the copy queue.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>) {
+        let _tjit = crate::tjit::scope(crate::tjit::HEAP_SEND);
         crate::heapfeed::send(number, |copies| {
             crate::submitzones::note_heap(copies.len(), copies.iter().map(|c| c.len).sum());
             crate::submitzones::timed(crate::submitzones::T_HEAP_COPY, || {
@@ -8126,6 +8136,7 @@ impl Host {
     /// to keep until then.
     pub(crate) fn copy_send<R: std::borrow::Borrow<ID3D12Resource>>(&self, number: u64, copies: &[CopyUp<R>]) {
         let _zone = larp_tracy::zone!("copy_send");
+        let _tjit = crate::tjit::scope(crate::tjit::COPY_SEND);
         if copies.is_empty() {
             return;
         }
@@ -8143,6 +8154,7 @@ impl Host {
         // SAFETY: the list's last submission finished; the caller keeps the
         // source and destination buffers alive until this one finishes.
         let sent = crate::submitzones::timed(crate::submitzones::T_COPY_RECORD, || unsafe {
+            let _tjit = crate::tjit::scope(crate::tjit::COPY_RECORD);
             crate::submitzones::host(|| -> windows::core::Result<()> {
                 plan.emit(upload, |index, at, offset, len| {
                     let copy = &copies[index];
@@ -8260,13 +8272,15 @@ impl Host {
     /// left the registry.
     fn texture_send(&self, number: u64, mut coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("texture_send");
+        let _tjit = crate::tjit::scope(crate::tjit::TEXTURE_SEND);
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
         crate::submitzones::timed(crate::submitzones::T_TEX_MIPS, || {
             self.mips_send(number, coalesce.as_deref_mut());
         });
         crate::submitzones::timed(crate::submitzones::T_TEX_DRAIN, || {
-            if let Some(drained) = crate::texevents::take() {
+            let drained = crate::submitzones::timed(crate::submitzones::T_TEX_TAKE, || crate::texevents::take());
+            if let Some(drained) = drained {
                 self.texture_drain(number, drained, coalesce);
             }
         });
@@ -8274,10 +8288,12 @@ impl Host {
         if !due.is_empty() {
             crate::submitzones::timed(crate::submitzones::T_TEX_DUE, || {
                 let began = std::time::Instant::now();
-                for handle in due {
-                    crate::descriptor::mirror_now(handle);
-                    crate::texevents::tried(handle);
-                }
+                crate::submitzones::timed(crate::submitzones::T_TEX_REMAKE, || {
+                    for handle in due {
+                        crate::descriptor::mirror_now(handle);
+                        crate::texevents::tried(handle);
+                    }
+                });
                 crate::texevents::flips_took(began.elapsed().as_micros() as u64);
             });
         }
@@ -8319,9 +8335,11 @@ impl Host {
         if !textures.is_empty() {
             // These textures may be named by views in heaps, which are
             // not tracked per flight.
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
+            let Some((lease, list)) = crate::submitzones::timed(crate::submitzones::T_TEX_LIST, || {
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+                self.small_list()
+            }) else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             let ahead = coalesce.is_none();
@@ -8389,16 +8407,20 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
-        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::submitzones::timed(crate::submitzones::T_TEX_RETIRE, || {
+            retire_unique_upload_buffers(
+                drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
+            );
+        });
+        crate::submitzones::timed(crate::submitzones::T_TEX_REMAKE, || {
+            for handle in drained.mirrors {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+            }
+            // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+            for handle in drained.remakes {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+            }
+        });
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -8420,7 +8442,7 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let (mut ops, ticket) = crate::mips::take();
+        let (mut ops, ticket) = crate::submitzones::timed(crate::submitzones::T_TEX_TAKE, crate::mips::take);
         if ops.is_empty() {
             return;
         }
@@ -8454,8 +8476,10 @@ impl Host {
             }
         }
         let ahead = coalesce.is_none();
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
-        let Some((lease, list)) = self.small_list() else {
+        let Some((lease, list)) = crate::submitzones::timed(crate::submitzones::T_TEX_LIST, || {
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+            self.small_list()
+        }) else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
@@ -8468,35 +8492,37 @@ impl Host {
         // barriers can run without re-hashing or re-allocating.
         use mip_early::ResolvedOp;
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
-        for (op_idx, op) in ops.iter().enumerate() {
-            match op {
-                Op::Upload { into, buffer, .. } => {
-                    buffers.push(buffer.clone());
-                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::Upload { op_idx, into: i });
+        crate::submitzones::timed(crate::submitzones::T_TEX_QUEUE, || {
+            for (op_idx, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Upload { into, buffer, .. } => {
+                        buffers.push(buffer.clone());
+                        if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                            resolved.push(ResolvedOp::Upload { op_idx, into: i });
+                        }
                     }
-                }
-                Op::GpuUpload { into, prepared, .. } => {
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
-                    if let Some(i) = find(&mut seen, &mut seen_idx, into) {
-                        resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
+                    Op::GpuUpload { into, prepared, .. } => {
+                        buffers.push(prepared.raw.clone());
+                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                        if let Some(i) = find(&mut seen, &mut seen_idx, into) {
+                            resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
+                        }
                     }
-                }
-                Op::Copy { from, into, .. } => {
-                    if let (Some(f), Some(i)) = (
-                        find(&mut seen, &mut seen_idx, from),
-                        find(&mut seen, &mut seen_idx, into),
-                    ) {
-                        resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                    Op::Copy { from, into, .. } => {
+                        if let (Some(f), Some(i)) = (
+                            find(&mut seen, &mut seen_idx, from),
+                            find(&mut seen, &mut seen_idx, into),
+                        ) {
+                            resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                        }
                     }
-                }
-                Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_idx, hosted);
-                    shows.push((*handle, hosted.clone()));
+                    Op::Shows { handle, hosted } => {
+                        let _ = find(&mut seen, &mut seen_idx, hosted);
+                        shows.push((*handle, hosted.clone()));
+                    }
                 }
             }
-        }
+        });
         // Consume a complete, closed list only if all of its uploads remain
         // independent after resolution. The normal list still owns transitions.
         let prefix = ticket.adopt(
@@ -11362,6 +11388,7 @@ impl Host {
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
+                let _tjit = crate::tjit::scope(crate::tjit::EXECUTE);
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
                 let _order = (queue == crate::queues::COMPUTE).then(|| {
@@ -12781,6 +12808,7 @@ impl HostList {
 
     /// At submission, take this list's card fills and note what they read.
     fn prelude_fills(&self, noted: &mut PreludeNotes) -> Vec<CardFill> {
+        let _tjit = crate::tjit::scope(crate::tjit::PRELUDE_FILLS);
         if !self.has_dirty(DIRTY_CARD_FILLS) {
             return Vec::new();
         }
@@ -15017,6 +15045,7 @@ impl Meter {
     fn intervals_line(&mut self) {
         self.gate.report();
         crate::submitzones::report(self.intervals.len() as f64);
+        crate::tjit::report(self.intervals.len() as f64);
         let mut times = std::mem::take(&mut self.intervals);
         let adaptive_wait_us = std::mem::take(&mut self.adaptive_wait_us);
         if times.len() >= 2 {
@@ -15049,10 +15078,11 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND, now: std::time::Instant) {
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
         for i in 0..HITCH_SLOTS {
-            if i != HITCH_TEX_COUNT {
+            if i != HITCH_TEX_COUNT && i != HITCH_HOOK_CALLS {
                 HITCH_SUM[i].fetch_add(h_us[i], Ordering::Relaxed);
             }
         }
+        HITCH_SUM[HITCH_HOOK_CALLS].fetch_add(h_us[HITCH_HOOK_CALLS], Ordering::Relaxed);
         let drawn_now = crate::draw::drawn();
         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_PREV.swap(drawn_now, Ordering::Relaxed));
         if let Some(before) = self.presented.replace(now) {
@@ -15080,6 +15110,8 @@ impl Meter {
                     pso_wait_ms = format_args!("{:.1}", h_us[HITCH_PSO_WAIT] as f64 / 1e3),
                     tex_make_ms = format_args!("{:.1}", h_us[HITCH_TEX_MAKE] as f64 / 1e3),
                     tex_made = h_us[HITCH_TEX_COUNT],
+                    hooks_ms = format_args!("{:.1}", h_us[HITCH_TITLE_HOOKS] as f64 / 1e3),
+                    hook_calls = h_us[HITCH_HOOK_CALLS],
                     draws = frame_draws,
                     making = crate::pipeline::making(),
                     "hitch: frame interval exceeded threshold"
@@ -15378,7 +15410,7 @@ impl Meter {
                 let h: [u64; HITCH_SLOTS] = HITCH_SUM.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
                 let per = |i: usize| h[i] as f64 / 1e3 / frames;
                 tracing::info!(
-                    "frame breakdown per frame: present={:.2} dlssfg={:.2} prep={:.2} pre_prep={:.2} gpu_wait={:.2} thin_wait={:.2} reflex={:.2} frame_wait={:.2} pace_wait={:.2} heapfeed={:.2} pso_wait={:.2} tex_make={:.2} (draws={draws:.0})",
+                    "frame breakdown per frame: present={:.2} dlssfg={:.2} prep={:.2} pre_prep={:.2} gpu_wait={:.2} thin_wait={:.2} reflex={:.2} frame_wait={:.2} pace_wait={:.2} heapfeed={:.2} pso_wait={:.2} tex_make={:.2} hooks={:.2} hook_calls={:.0} (draws={draws:.0})",
                     per(HITCH_PRESENT),
                     per(HITCH_DLSSFG),
                     per(HITCH_PREP),
@@ -15391,6 +15423,8 @@ impl Meter {
                     per(HITCH_HEAPFEED),
                     per(HITCH_PSO_WAIT),
                     per(HITCH_TEX_MAKE),
+                    per(HITCH_TITLE_HOOKS),
+                    h[HITCH_HOOK_CALLS] as f64 / frames,
                 );
             }
             tracing::info!(

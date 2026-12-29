@@ -16,7 +16,7 @@ use larp_gpu::ui_lang;
 use crate::modules::gameinput::mnk;
 use crate::vehicle::AutoCenterMode;
 
-use super::{Pick, QUEUED, State, save_choice, state, zh, zh_controls};
+use super::{Opt, Pick, QUEUED, State, save_choice, state, zh, zh_controls};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -1131,6 +1131,51 @@ fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
         && !larp_gpu::dlss::native_available()
 }
 
+/// Whether the water filter is on (its mode is not off): the brighter water
+/// reflections only work while it is.
+fn water_filter_on(opts: &[Opt]) -> bool {
+    let Some(opt) = opts.iter().find(|o| o.def.target == Target::WaterFilter) else { return true };
+    if let Some((_, value)) = &opt.env {
+        return *value >= 0.5;
+    }
+    match opt.running.or(opt.wanted) {
+        None => true,
+        Some(i) => opt.def.choices.get(i).is_some_and(|c| c.value >= 0.5),
+    }
+}
+
+/// Whether full-detail reflections are on (the default is off): the
+/// high-resolution reflection shadows only work while they are.
+fn full_reflections_on(opts: &[Opt]) -> bool {
+    let Some(opt) = opts.iter().find(|o| o.def.target == Target::FullReflections) else { return true };
+    if let Some((_, value)) = &opt.env {
+        return *value >= 0.5;
+    }
+    match opt.running.or(opt.wanted) {
+        None => false,
+        Some(i) => opt.def.choices.get(i).is_some_and(|c| c.value >= 0.5),
+    }
+}
+
+/// Whether `def`'s row is locked for now: the brighter water reflections
+/// while the water filter is off, the high-resolution reflection shadows
+/// while full-detail reflections are off.
+fn locked_row(def: &larp_game::settings::Setting, opts: &[Opt]) -> bool {
+    match def.target {
+        Target::StrongerWater => !water_filter_on(opts),
+        Target::SharpReflectionShadows => !full_reflections_on(opts),
+        _ => false,
+    }
+}
+
+/// Why a locked row cannot be changed, for the menu's note.
+fn locked_hint(def: &larp_game::settings::Setting) -> (&'static str, &'static str) {
+    match def.target {
+        Target::SharpReflectionShadows => ("需要先开启全细节反射。", "Turn on Full-detail reflections first."),
+        _ => ("需要先开启水面滤波。", "Turn on Water filter first."),
+    }
+}
+
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those
 /// the menu leaves out.
 fn step_choice(def: &larp_game::settings::Setting, from: usize, step: usize, n: usize) -> usize {
@@ -1649,6 +1694,11 @@ fn act_on(s: &mut State, act: u32) {
     let at = snap_cursor(&slots, s.menu.cursor[page]);
     let Some(Slot::Opt(o)) = slots.get(at).copied() else { return };
     s.menu.note = None;
+    if locked_row(s.opts[o].def, &s.opts) && act & CONFIRM != 0 {
+        let (zh, en) = locked_hint(s.opts[o].def);
+        s.menu.note = Some(ui_lang::t(zh, en).to_owned());
+        return;
+    }
     if let Some(e) = s.menu.edit {
         let def = s.opts[o].def;
         if def.target == Target::FirstPersonFov {
@@ -1721,6 +1771,7 @@ fn change(s: &mut State, o: usize, to: Pick) {
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
+    let filter_off = def.target == Target::WaterFilter && to.is_some_and(|i| def.choices[i].value < 0.5);
     let text = to.map_or("default", |i| def.choices[i].text);
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // The FOV slider previews before confirmation. All other choices
@@ -1760,6 +1811,19 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    // Turning the water filter off turns the brighter reflections off too:
+    // they are made by its pass.
+    if filter_off {
+        if let Some(so) = s.opts.iter().position(|o| o.def.target == Target::StrongerWater) {
+            let on = match s.opts[so].running.or(s.opts[so].wanted) {
+                None => false,
+                Some(i) => s.opts[so].def.choices.get(i).is_some_and(|c| c.value >= 0.5),
+            };
+            if on {
+                change(s, so, Some(0));
+            }
+        }
+    }
 }
 
 /// Wraps text to `width` grid columns; CJK characters break between any two
@@ -2383,7 +2447,7 @@ fn show(s: &mut State) {
                 badge = Some((String::new(), tone));
             }
             (None, None) => {
-                value = opt.text(opt.wanted);
+                value = if locked_row(opt.def, &s.opts) { opt.text(Some(0)) } else { opt.text(opt.wanted) };
                 let (_, tone) = when_text(opt.when(s.live));
                 badge = Some((String::new(), tone));
             }
@@ -2393,7 +2457,7 @@ fn show(s: &mut State) {
             value,
             selected,
             editing,
-            disabled: false,
+            disabled: locked_row(opt.def, &s.opts),
             group: false,
             badge,
             slider: None,
@@ -2413,7 +2477,11 @@ fn show(s: &mut State) {
     let mut status_tone = Tone::Later;
     if s.menu.note.is_none() {
         if let Some(o) = selected {
-            if let (Some((text, _)), Some(var)) = (&o.env, o.def.env) {
+            if locked_row(o.def, &s.opts) {
+                let (zh, en) = locked_hint(o.def);
+                status = ui_lang::t(zh, en).to_string();
+                status_tone = Tone::Fixed;
+            } else if let (Some((text, _)), Some(var)) = (&o.env, o.def.env) {
                 status = if ui_lang::in_english() {
                     format!("Fixed by {var}={text}; the file's value has no effect.")
                 } else {

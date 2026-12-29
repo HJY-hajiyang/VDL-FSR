@@ -118,6 +118,12 @@ mod meshexact;
 mod own_bits;
 mod postfx;
 pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+mod cloud_detail;
+pub use cloud_detail::{cloud_detail_for, with_cloud_detail};
+mod hit_sun;
+pub use hit_sun::{reflection_shadows_for, with_reflection_shadows};
+pub mod sun_rays;
+pub use sun_rays::{sun_rays_for, with_sun_rays};
 mod rect;
 mod sampler;
 mod shader;
@@ -585,10 +591,19 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
     let mut native = translated_program(&c)?;
+    // The full-res sun shadow trace and the eight-group tile counts, in the
+    // console code before anything reads it (`larp_gpu::sun_rays`).
+    sun_rays::apply(&mut native);
     // The PostFX effects [`with_postfx_strips`] leaves out, in the console code before anything
     // reads it: every form and retry below starts from this program (as Darner's
     // `translate_plain`).
     postfx::apply(&mut native);
+    // The finer cloud octaves (WingVIn's `cloud_detail`), in the console code
+    // before anything reads it, as the strips above.
+    cloud_detail::apply(&mut native);
+    // The reflection shadow lookups (WingVIn's `hit_sun`), in the console code
+    // before anything reads it.
+    hit_sun::apply(&mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

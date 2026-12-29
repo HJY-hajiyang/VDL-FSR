@@ -27,8 +27,9 @@
 //! described: there is no derivation from title memory to fall back on.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// What describes a table bound by address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -110,11 +111,97 @@ pub(crate) fn unfilled(table: u64) -> Described {
     persistent().and_then(|p| p.at(table)).map_or(Described::None, Described::Persistent)
 }
 
+/// A decoded layout kept by the first Trace-JIT pattern cache: the signature
+/// of a layout's bytes and the entry list `entries` returns for it.
+struct CachedLayout {
+    count: u32,
+    entries: Vec<u32>,
+}
+
+const CACHE_SHARDS: usize = 16;
+
+struct LayoutCache {
+    shards: [RwLock<HashMap<u64, Arc<CachedLayout>>>; CACHE_SHARDS],
+}
+
+fn layout_cache() -> &'static LayoutCache {
+    static CACHE: OnceLock<LayoutCache> = OnceLock::new();
+    CACHE.get_or_init(|| LayoutCache {
+        shards: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+    })
+}
+
+fn cache_get(sig: u64, count: u32) -> Option<Arc<CachedLayout>> {
+    let cache = layout_cache();
+    let map = cache.shards[(sig as usize) & (CACHE_SHARDS - 1)]
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let hit = map.get(&sig)?;
+    (hit.count == count).then(|| hit.clone())
+}
+
+fn cache_store(sig: u64, count: u32, entries: Vec<u32>) {
+    let cache = layout_cache();
+    let mut map = cache.shards[(sig as usize) & (CACHE_SHARDS - 1)]
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() < 65536 {
+        map.insert(sig, Arc::new(CachedLayout { count, entries }));
+    }
+}
+
+fn runs_of(layout: u64, persistent: bool) -> [usize; 3] {
+    let byte = |at: u64| -> usize {
+        // SAFETY: a layout the title's fill or table object names, title
+        // data that lives as long as the program or the object using it.
+        usize::from(unsafe { ((layout + at) as *const u8).read() })
+    };
+    // The runs as the title's code that fills such a table reads them.
+    if persistent {
+        [byte(10) + byte(11), byte(12) + byte(13), byte(15)]
+    } else {
+        [byte(11), byte(13), byte(15)]
+    }
+}
+
+/// The cache signature of a layout: its persistent flag, slot count, runs
+/// and entry words hashed. Reading and hashing is cheaper than decoding,
+/// and a layout rewritten at the same address (tests, or title data reused)
+/// gets another signature.
+fn layout_sig(layout: u64, persistent: bool) -> (u64, u32, [usize; 3]) {
+    // SAFETY: as above, its slot count.
+    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    let runs = runs_of(layout, persistent);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(persistent) ^ (u64::from(count) << 1);
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for r in runs {
+        mix(r as u64);
+    }
+    let len = runs.iter().sum::<usize>();
+    let mut at = layout + 24;
+    for _ in 0..len {
+        // SAFETY: the layout's `len` words begin at +24.
+        let word = unsafe { (at as *const u32).read_unaligned() };
+        at += 4;
+        mix(u64::from(word));
+    }
+    (h, count, runs)
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
 /// [`CLASS_SHIFT`]), read from its layout now. None for no description or
 /// no layout. An entry at or past the table's size is left out (said once).
+///
+/// Trace-JIT V1 pattern cache: a layout's decoded entries are kept by the
+/// signature of its bytes, so a repeat copies the entries instead of
+/// decoding the layout words. `LARP_TJIT_CACHE=0` disables;
+/// `LARP_TJIT_CHECK=1` decodes again on hits and counts mismatches.
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
+    let _tjit = crate::tjit::scope(crate::tjit::TABLE_ENTRIES);
     let (layout, persistent) = match described {
         Described::None => return None,
         Described::Transient(layout) => (layout, false),
@@ -123,22 +210,52 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> usize {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        usize::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
-    // The runs as the title's code that fills such a table reads them.
-    let runs = if persistent {
-        [byte(10) + byte(11), byte(12) + byte(13), byte(15)]
+    let use_cache = crate::tjit::cache_on();
+    let (count, runs, sig) = if use_cache {
+        let (sig, count, runs) = layout_sig(layout, persistent);
+        (count, runs, Some(sig))
     } else {
-        [byte(11), byte(13), byte(15)]
+        // SAFETY: as above, its slot count.
+        let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+        (count, runs_of(layout, persistent), None)
     };
+    if let Some(sig) = sig {
+        if let Some(cached) = cache_get(sig, count) {
+            if crate::tjit::check_on() {
+                let mut fresh = Vec::new();
+                decode_layout(layout, count, runs, &mut fresh);
+                if fresh.as_slice() != cached.entries.as_slice() {
+                    crate::tjit::cache_mismatch();
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!(
+                            layout = format_args!("{layout:#x}"),
+                            "tjit: layout cache mismatch; using the fresh decode"
+                        );
+                    });
+                    out.extend_from_slice(&fresh);
+                    cache_store(sig, count, fresh);
+                    return Some(count);
+                }
+            }
+            crate::tjit::cache_hit();
+            out.extend_from_slice(&cached.entries);
+            return Some(count);
+        }
+        crate::tjit::cache_miss();
+        let start = out.len();
+        decode_layout(layout, count, runs, out);
+        cache_store(sig, count, out[start..].to_vec());
+        return Some(count);
+    }
+    decode_layout(layout, count, runs, out);
+    Some(count)
+}
+
+fn decode_layout(layout: u64, count: u32, runs: [usize; 3], out: &mut Vec<u32>) {
     let len = runs.iter().sum::<usize>();
     if len == 0 {
-        return Some(count);
+        return;
     }
     // Reserve once and validate the whole layout before publishing the
     // new entries. This keeps per-entry pushes and bounds branches out of
@@ -166,7 +283,6 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     } else {
         append_valid_entries(layout, count, runs, out);
     }
-    Some(count)
 }
 
 /// The malformed layout path compacts the valid entries in the same order.

@@ -175,7 +175,13 @@ pub(crate) const T_FEED_ASSEMBLE: usize = 29;
 pub(crate) const T_PRELUDE_FILLS: usize = 30;
 pub(crate) const T_PRELUDE_FLUSH: usize = 31;
 pub(crate) const T_PRELUDE_FOLD: usize = 32;
-const TIMED: usize = 33;
+pub(crate) const T_TEX_TAKE: usize = 33;
+pub(crate) const T_TEX_QUEUE: usize = 34;
+pub(crate) const T_TEX_LIST: usize = 35;
+pub(crate) const T_TEX_RECORD: usize = 36;
+pub(crate) const T_TEX_RETIRE: usize = 37;
+pub(crate) const T_TEX_REMAKE: usize = 38;
+const TIMED: usize = 39;
 static TIMED_US: [AtomicU64; TIMED] = [const { AtomicU64::new(0) }; TIMED];
 const TIMED_NAMES: [&str; TIMED] = [
     "owned_sends",
@@ -211,6 +217,12 @@ const TIMED_NAMES: [&str; TIMED] = [
     "prelude_fills",
     "prelude_flush",
     "prelude_fold",
+    "tex_take",
+    "tex_queue",
+    "tex_list",
+    "tex_record",
+    "tex_retire",
+    "tex_remake",
 ];
 static HEAP_COPIES: AtomicU64 = AtomicU64::new(0);
 static HEAP_BYTES: AtomicU64 = AtomicU64::new(0);

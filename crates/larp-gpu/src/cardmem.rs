@@ -87,7 +87,6 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
-        | Pool::RayReconstruction
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -723,10 +722,10 @@ pub(crate) fn compaction_threshold(f: Figures) -> u64 {
     f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler_on()))
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether frame generation is on, so takes card memory of its own
+/// ([`placement_cap`]).
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::dlssfg::generated_each() > 0
 }
 
 fn placement_room() -> u64 {

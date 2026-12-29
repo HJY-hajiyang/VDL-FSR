@@ -208,6 +208,8 @@ function wireEvents(): void {
         saveTitleSetting('frame_generation', '2x')
       }
       saveTitleSetting(key, target.value)
+      if (key === 'water_filter' && target.value === 'off') saveTitleSetting('stronger_water', 'default')
+      if (key === 'full_reflections' && target.value !== 'on') saveTitleSetting('sharp_reflection_shadows', 'default')
       ensureLegacyXessGenerator(target.dataset.setting, target.value)
       refreshSettingsViewPreservingFocus()
     } else if (target.dataset.option) {

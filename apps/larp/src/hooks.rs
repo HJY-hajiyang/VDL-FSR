@@ -1183,6 +1183,11 @@ static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// layout, for the bind that follows on this thread
 /// (`larp_gpu::tablefill`).
 fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
+    let _tjit = larp_gpu::tjit::scope(if N == 0 {
+        larp_gpu::tjit::DESCRIPTOR_FILL_GFX
+    } else {
+        larp_gpu::tjit::DESCRIPTOR_FILL_COMPUTE
+    });
     // SAFETY: the function as it was, three integer arguments; it returns
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
@@ -2086,6 +2091,58 @@ pub fn rt_ultra(blake3_hex: &str, base: usize) {
     if let Err(error) = started {
         tracing::warn!("RT Ultra: fallback thread did not start: {error}");
     }
+}
+
+/// High-resolution reflection shadows (`sharp_reflection_shadows`): the title
+/// leaves out what casts no shadow the camera sees, and with it shadows that
+/// fall on what a reflection shows. Ported from WingVIn's
+/// `shadows::sharpen_reflected`: the call that finds the planes to leave
+/// things out by is answered with no planes. Only for the retail build the
+/// call site was verified against.
+pub fn sharpen_reflected(blake3_hex: &str, base: usize) {
+    if !larp_hle::settings::sharp_reflection_shadows() {
+        return;
+    }
+    const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if !blake3_hex.eq_ignore_ascii_case(BUILD) {
+        tracing::warn!("reflection shadows: high-resolution shadows skipped (not the retail build)");
+        return;
+    }
+    const CALL: usize = 0x0097_f733;
+    const EXPECTED: [u8; 5] = [0xe8, 0x78, 0x37, 0xab, 0x04];
+    const FIND: usize = 0x0543_2eb0;
+    FIND_PLANES.store(base + FIND, Ordering::Relaxed);
+    // SAFETY: the build pins the call site to the title's mapped code, and no title code runs yet.
+    match unsafe { larp_loader::call_site(base + CALL, &EXPECTED, find_no_planes as *const () as usize) } {
+        Ok(()) => tracing::info!("reflection shadows: casters visible only in reflections are kept"),
+        Err(e) => {
+            tracing::warn!("reflection shadows: the call that culls casters at title+{CALL:#x} not changed: {e}")
+        }
+    }
+}
+
+static FIND_PLANES: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's `find_planes` (`0x543_2eb0`), then the planes it found are
+/// cleared so casters that only appear in reflections are kept.
+unsafe extern "win64" fn find_no_planes(
+    view: *mut [f32; 4],
+    planes: *mut [[f32; 4]; 16],
+    fit: *const [f32; 4],
+) -> u32 {
+    const NEVER: f32 = -1.0e8;
+    let original: unsafe extern "win64" fn(*mut [f32; 4], *mut [[f32; 4]; 16], *const [f32; 4]) -> u32 =
+        unsafe { std::mem::transmute(FIND_PLANES.load(Ordering::Relaxed)) };
+    // SAFETY: the title's own call and arguments; its function writes all of these
+    // fields of the view, and the planes.
+    unsafe {
+        original(view, planes, fit);
+        *planes = [[0.0; 4]; 16];
+        *view.add(13).cast() = [[0.0f32; 4]; 16];
+        *view.add(29).cast::<u32>() = 0;
+        *view.add(30).cast() = [[NEVER; 4]; 4];
+    }
+    0
 }
 
 /// Detours the title's settings apply and its settings manager's update

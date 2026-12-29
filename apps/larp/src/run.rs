@@ -311,8 +311,8 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    let rr_at_start = dlss(&hash, &image)?;
-    apply_denoiser_patches(&hash, image.base(), rr_at_start);
+    dlss(&hash, &image)?;
+    apply_denoiser_patches(&hash, image.base());
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
@@ -324,6 +324,10 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { gi_ultra::full_reflections(&hash, image.base()) };
     crate::hooks::rt_ultra(&hash, image.base());
+    crate::hooks::sharpen_reflected(&hash, image.base());
+    if larp_hle::settings::sharp_sun_shadows() {
+        larp_gpu::sun_rays::configure(title_dir);
+    }
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(
@@ -450,14 +454,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             }
         }
     }
-    // FSR Ray Regeneration: whether this device runs AMD's denoiser
-    // (RDNA 4 and later). Asked for only.
-    if larp_hle::rayregen::asked() {
-        match larp_hle::rayregen::prepare() {
-            Ok(line) => println!("dlss           FSR Ray Regeneration: {line}"),
-            Err(why) => println!("dlss           FSR Ray Regeneration not there: {why}"),
-        }
-    }
     if !ready {
         crate::hooks::upscaler_fallback(image.base(), &mode);
         not_used("none of DLSS, FSR and XeSS is there");
@@ -480,10 +476,10 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
             println!("dlss           {line}");
         }
     }
-    Ok(hooked && dlss::rr_at_start() && larp_hle::rr::asked())
+    Ok(hooked)
 }
 
-fn apply_denoiser_patches(hash: &str, base: usize, _rr_active: bool) {
+fn apply_denoiser_patches(hash: &str, base: usize) {
     let Some(build) = larp_game::identify(hash) else {
         return;
     };

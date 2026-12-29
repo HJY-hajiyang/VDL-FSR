@@ -1310,6 +1310,35 @@ fn partition_overlapping_small_writes(
     }
     conflict_seqs.sort_unstable();
     conflict_seqs.dedup();
+    // Keep `conflict_spans` sorted and merged (disjoint): a write meets one iff
+    // the last span starting before its end reaches past its start (a binary
+    // search, not a scan of every span for every write). A moved write's span
+    // is merged in at once, so later writes in the same pass see it.
+    conflict_spans.sort_unstable();
+    {
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(conflict_spans.len());
+        for &(lo, hi) in conflict_spans.iter() {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        conflict_spans = merged;
+    }
+    fn merge_span(spans: &mut Vec<(u64, u64)>, lo: u64, hi: u64) {
+        let start = spans.partition_point(|&(_, b)| b < lo);
+        let mut end = start;
+        let (mut nlo, mut nhi) = (lo, hi);
+        while end < spans.len() && spans[end].0 <= nhi {
+            nlo = nlo.min(spans[end].0);
+            nhi = nhi.max(spans[end].1);
+            end += 1;
+        }
+        spans.splice(start..end, std::iter::once((nlo, nhi)));
+    }
     // Move any small write intersecting a conflicting large write into
     // `overlap_out`, expanding `conflict_spans` to the union of moved small
     // writes so transitive small-small overlaps stay in `overlap_out` too.
@@ -1317,9 +1346,11 @@ fn partition_overlapping_small_writes(
         let before = overlap_out.len();
         writes.retain(|w| {
             let w_end = w.at + u64::from(w.len);
-            if conflict_spans.iter().any(|&(lo, hi)| w.at < hi && w_end > lo) {
+            let idx = conflict_spans.partition_point(|&(lo, _)| lo < w_end);
+            let hit = idx > 0 && conflict_spans[idx - 1].1 > w.at;
+            if hit {
                 overlap_out.push(*w);
-                conflict_spans.push((w.at, w_end));
+                merge_span(&mut conflict_spans, w.at, w_end);
                 false
             } else {
                 true
@@ -1378,6 +1409,7 @@ fn flush_sharded_batch(
         };
         let Piece { buffer, offset, data, arena } = piece;
         crate::submitzones::timed(crate::submitzones::T_FEED_ASSEMBLE, || {
+            let _tjit = crate::tjit::scope(crate::tjit::FEED_ASSEMBLE);
             let group = &mut writes[block.first..block.first + block.count];
             let block_seq = group.iter().map(|w| w.seq).max().unwrap_or(0);
             if !block.has_overlap {
@@ -1575,7 +1607,11 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
                     let scratch_off = s.scratch.len();
-                    s.scratch.resize(scratch_off + byte_len, 0);
+                    // No zero-fill: `take` writes every byte below.
+                    s.scratch.reserve(byte_len);
+                    // SAFETY: capacity for `scratch_off + byte_len` was reserved above and
+                    // `take` initialises all `byte_len` bytes.
+                    unsafe { s.scratch.set_len(scratch_off + byte_len) };
                     // SAFETY: `s.scratch` is normal cached RAM of length `scratch_off + byte_len`.
                     take(a, unsafe { s.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
                     let at = (a - start) as u64;
@@ -2025,7 +2061,29 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+/// Whether the feed hook is timed (`LARP_HITCH_HOOKS=1`): off by default, since
+/// two `Instant::now()` per title write add up over the thousands a frame.
+fn hooks_timing_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_HITCH_HOOKS").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes")
+        )
+    })
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
+    if hooks_timing_on() {
+        let t0 = std::time::Instant::now();
+        written_inner(address, len, event);
+        crate::host::note_hitch_us(crate::host::HITCH_TITLE_HOOKS, t0.elapsed().as_micros() as u64);
+    } else {
+        written_inner(address, len, event);
+    }
+}
+
+fn written_inner(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
     }
@@ -3264,6 +3322,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
     };
     if !sc.writes.is_empty() {
         crate::submitzones::timed(crate::submitzones::T_FEED_COALESCE, || {
+        let _tjit = crate::tjit::scope(crate::tjit::FEED_COALESCE);
         let own_gen = CARDS_OWN_GEN.load(Ordering::Acquire);
         if sc.cards_own_gen != own_gen {
             sc.cards_own = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner()).clone();

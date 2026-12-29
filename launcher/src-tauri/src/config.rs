@@ -139,7 +139,7 @@ impl Default for LaunchOptions {
             allow_tearing: true,
             vsync: false,
             async_compute: true,
-            weather_fix: false,
+            weather_fix: true,
             rt_ultra: "off".into(),
             gpu_crash_diagnostics: false,
             ds_input: PlayStationInput::Auto,

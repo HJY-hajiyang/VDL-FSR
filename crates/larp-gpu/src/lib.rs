@@ -15,8 +15,23 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Clean detail changes: the title's quad sample mask is rounded to whole
+/// quads while a level of detail changes (WingVIn's `sample_mask::detail_change`).
+static CLEAN_DETAIL_CHANGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns clean detail changes on or off (`larp_hle::settings`).
+pub fn ask_clean_detail_changes(on: bool) {
+    CLEAN_DETAIL_CHANGES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn clean_detail_changes() -> bool {
+    CLEAN_DETAIL_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 mod submitzones;
 mod submitahead;
+pub mod water_filter;
+pub mod tjit;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -63,8 +78,6 @@ pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
 pub mod framewarp;
-pub mod rr;
-pub mod rayregen;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
@@ -135,6 +148,8 @@ pub use sampler::{
 pub mod shader_cache;
 pub mod shader_replace;
 pub mod sharpen;
+pub mod colour;
+pub mod sun_rays;
 mod memory;
 mod shadow;
 mod safecopy;
