@@ -1607,13 +1607,15 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {
                     let scratch_off = s.scratch.len();
-                    // No zero-fill: `take` writes every byte below.
+                    // No zero-fill: reserve, let `take` write every byte, then
+                    // publish the new length.
                     s.scratch.reserve(byte_len);
-                    // SAFETY: capacity for `scratch_off + byte_len` was reserved above and
-                    // `take` initialises all `byte_len` bytes.
-                    unsafe { s.scratch.set_len(scratch_off + byte_len) };
-                    // SAFETY: `s.scratch` is normal cached RAM of length `scratch_off + byte_len`.
+                    // SAFETY: capacity for `scratch_off + byte_len` was reserved above;
+                    // `take` writes all `byte_len` bytes before `set_len` publishes them.
                     take(a, unsafe { s.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+                    // SAFETY: `take` initialised every byte below `scratch_off + byte_len`.
+                    #[allow(clippy::uninit_vec)]
+                    unsafe { s.scratch.set_len(scratch_off + byte_len) };
                     let at = (a - start) as u64;
                     let seq = next_seq();
                     s.pending_min_at = s.pending_min_at.min(at);
