@@ -18,6 +18,7 @@ mod save_import;
 mod settings;
 mod shortcut;
 mod update;
+mod updater;
 mod window_state;
 
 #[cfg(test)]
@@ -1003,6 +1004,11 @@ fn main() {
             open_logs,
             open_folder,
             update::check_update,
+            updater::download_update,
+            updater::cancel_update_download,
+            updater::apply_update,
+            updater::pending_update,
+            updater::finish_update,
             open_cache,
             open_url,
             list_mods,

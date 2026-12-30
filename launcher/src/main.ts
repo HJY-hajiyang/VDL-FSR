@@ -66,7 +66,9 @@ import {
   type Paths,
   type RuntimeProgress,
   type SettingsTab,
+  type UpdateProgress,
 } from './types'
+import { handleUpdateProgress, initUpdate } from './update'
 import { navigationIndex } from './ui'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
@@ -403,6 +405,9 @@ async function main(): Promise<void> {
       updateTopbarLiveChip()
       if (state.tab === 'System') drawRuntimeProgress()
     }),
+    listen<UpdateProgress>('update-progress', ({ payload }) => {
+      handleUpdateProgress(payload)
+    }),
   ])
 
   await refreshNrState()
@@ -423,6 +428,7 @@ async function main(): Promise<void> {
   const repair = state.boot.platform?.messages.find(([id]) => id === 'repairInstall' || id === 'repairPaths' || id === 'coreConflict')
   if (repair && !state.boot.notice) setNotice(repair[1], true)
   deliverStartupStatus(state.boot.startupStatus)
+  void initUpdate()
 
   void refreshReady().then(() => {
     if (state.config.paths.larpExe) void refreshRuntimes(false)

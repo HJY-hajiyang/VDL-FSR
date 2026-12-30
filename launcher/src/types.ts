@@ -170,6 +170,19 @@ export interface RuntimeProgress {
   total: number | null
 }
 
+export interface UpdateProgress {
+  phase: string
+  message: string
+  done: number
+  total: number | null
+}
+
+export interface PendingUpdate {
+  version: string
+  prepare_shaders: boolean
+  launcher_new: string | null
+}
+
 export interface PathCheckState {
   version?: string
   state: 'ok' | 'missing' | 'optional' | 'error'

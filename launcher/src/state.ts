@@ -42,6 +42,9 @@ class LauncherState {
   runtimeBusy = false
   runtimeLoading = false
   runtimeProgress: RuntimeProgress | undefined
+  updating = false
+  updateProgress: import('./types').UpdateProgress | undefined
+  updatePending: import('./types').PendingUpdate | undefined
   packages: Package[] = []
   runtimesChecked = false
   runtimeRequest = 0

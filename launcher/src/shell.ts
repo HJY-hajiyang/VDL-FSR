@@ -127,13 +127,13 @@ function updateChrome(): void {
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates) && (kind !== 'shaders' || state.ready)
-    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || !valid
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updating || !valid
     if (kind === 'shaders') {
       btn.title = valid ? t("Translate and cache the game's shaders ahead of play") : t('Finish setup on the Play page first')
     }
   }
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-runtime]')) {
-    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || btn.dataset.unavailable === 'true'
+    btn.disabled = isBusyProcess() || state.runtimeBusy || !!state.setupBusy || state.updating || btn.dataset.unavailable === 'true'
   }
 }
 
@@ -156,7 +156,7 @@ function renderPane(): void {
 }
 
 async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void> {
-  if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy) return
+  if (isBusyProcess() || state.setupBusy || state.runtimeBusy || state.modsBusy || state.updating) return
   if (!pathsReady(kind, state.pathStates)) return
   if (kind === 'play') {
     state.launchStartedAt = Date.now()
