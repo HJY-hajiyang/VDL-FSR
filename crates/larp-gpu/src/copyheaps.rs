@@ -12,11 +12,17 @@
 //!
 //! Here a copy of up to [`MOST`] bytes is placed in a heap of [`SLAB`]
 //! bytes of the card's memory, buffers only, from the heap's first byte up:
-//! four copies of 64 KiB to a heap. A place is used once. The heap is new
+//! sixteen copies of 64 KiB to a heap. A place is used once. The heap is new
 //! and made zeroed, so a copy placed in it is zeroed as a committed one is,
 //! with no clear. A heap a copy no longer fits into is let go here; each
 //! copy placed in it holds it (private data), so it goes with the last of
 //! them, and the pool counts it whole until then.
+//!
+//! Making a heap is the call into the kernel that made each packed copy cost
+//! about half a millisecond at a scene load's heap pass (a run of 0.6.3p1:
+//! `uploaded_copy` 538 us a copy, thousands of them in one pass): with 256 KiB
+//! heaps one was made per four copies. A heap of 1 MiB makes it once per
+//! sixteen.
 //!
 //! Copies come and go by the thousand a minute, and a heap stays as long as
 //! any of its copies: replaying the trace's copies, heaps of 256 KiB held
@@ -37,8 +43,10 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
 };
 
-/// A heap's bytes: what an AMD driver gives a committed buffer of 64 KiB.
-pub(crate) const SLAB: u64 = 256 << 10;
+/// A heap's bytes: sixteen copies of 64 KiB. (256 KiB made one heap per four
+/// copies, and making a heap is the kernel call that dominated a scene load's
+/// heap pass.)
+pub(crate) const SLAB: u64 = 1 << 20;
 /// The largest copy packed. One of a whole heap's bytes saves nothing.
 pub(crate) const MOST: u64 = SLAB - STEP;
 /// The step a buffer is placed on in a heap
@@ -132,6 +140,7 @@ fn make() -> Option<ID3D12Heap> {
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
 fn place(size: u64) -> Option<(ID3D12Heap, u64)> {
+    let _tjit = crate::tjit::scope(crate::tjit::COPY_PLACE);
     let mut filling = FILLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(f) = filling.as_mut()
         && let Some(offset) = f.cutter.cut(size)
@@ -198,12 +207,11 @@ mod tests {
     const K64: u64 = 64 << 10;
 
     #[test]
-    fn four_copies_of_64_kib_fill_a_heap_and_a_fifth_needs_another() {
+    fn sixteen_copies_of_64_kib_fill_a_heap_and_a_seventeenth_needs_another() {
         let mut c = Cutter::default();
-        assert_eq!(c.cut(K64), Some(0));
-        assert_eq!(c.cut(K64), Some(K64));
-        assert_eq!(c.cut(K64), Some(2 * K64));
-        assert_eq!(c.cut(K64), Some(3 * K64));
+        for i in 0..16 {
+            assert_eq!(c.cut(K64), Some(i * K64));
+        }
         assert_eq!(c.cut(K64), None);
     }
 
@@ -213,12 +221,12 @@ mod tests {
         assert_eq!(c.cut(1), Some(0));
         assert_eq!(c.cut(K64 + 1), Some(K64));
         assert_eq!(c.cut(K64), Some(3 * K64));
-        assert_eq!(c.cut(1), None);
+        assert_eq!(c.cut(1), Some(4 * K64));
 
         let mut c = Cutter::default();
-        assert_eq!(c.cut(3 * K64), Some(0));
-        assert_eq!(c.cut(2 * K64), None, "no room left: a new heap");
-        assert_eq!(c.cut(K64), Some(3 * K64), "what fits still goes in");
+        assert_eq!(c.cut(SLAB - 2 * K64), Some(0));
+        assert_eq!(c.cut(3 * K64), None, "no room left: a new heap");
+        assert_eq!(c.cut(2 * K64), Some(SLAB - 2 * K64), "what fits still goes in");
         assert_eq!(c.cut(K64), None);
     }
 

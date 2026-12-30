@@ -1624,7 +1624,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     if !make || r.host.refused.load(Relaxed) {
         return None;
     }
-    let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = {
+        let _tjit = crate::tjit::scope(crate::tjit::HOST_MAKING);
+        r.host.making.lock().unwrap_or_else(|e| e.into_inner())
+    };
     if let Some(m) = r.host.get_made(trimmable) {
         return Some(m);
     }
@@ -1646,7 +1649,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let made_host = {
+        let _tjit = crate::tjit::scope(crate::tjit::HOST_TEXTURE);
+        host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None)
+    };
+    let Some((texture, casts)) = made_host else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1662,7 +1669,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             crate::object::title_name(this).map(|n| format!(" \"{n}\"")).unwrap_or_default()
         )
     });
-    let twin = twin_texture(&r.desc, &texture);
+    let twin = {
+        let _tjit = crate::tjit::scope(crate::tjit::TWIN);
+        twin_texture(&r.desc, &texture)
+    };
     // One line per depth texture with unordered access: its address is
     // the one target dumps and the captured frame's list of commands
     // name.
@@ -1696,13 +1706,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     // asks for the host copy finds it fed once its upload is queued.
     // So is one the host writes that the title wrote by a lock.
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
+        let _tjit = crate::tjit::scope(crate::tjit::HOST_EVENTS);
         crate::texevents::object_made(this, &host);
     }
     let made: Made = (host, twin);
     let _ = r.host.set_made(trimmable, made.clone());
     // Slots the title wrote with views of it while it had no host copy
     // are made before the next submission runs.
-    crate::descriptor::texture_made(this as usize);
+    {
+        let _tjit = crate::tjit::scope(crate::tjit::HOST_DESC);
+        crate::descriptor::texture_made(this as usize);
+    }
     Some(made)
 }
 

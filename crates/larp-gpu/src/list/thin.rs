@@ -48,7 +48,7 @@
 
 use super::*;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use crate::draw::{IndexView, VertexView};
@@ -68,6 +68,170 @@ fn chunk() -> usize {
             .filter(|&n| n >= 64)
             .unwrap_or(CHUNK)
     })
+}
+
+/// Whether list-translation profiling is on (`LARP_THIN_PROFILE=1`, or the
+/// marker file `%APPDATA%\app.skuza.vodka\larp-thin-profile.on`; off by
+/// default): per-chunk times, calls over 5 ms (op and words), a worker's
+/// claim to its first chunk, lock waits, and the workers' states and current
+/// ops when a submission waits over 5 ms.
+pub(crate) fn profile_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = matches!(
+            std::env::var("LARP_THIN_PROFILE").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE" | "yes")
+        );
+        let marker = std::env::var_os("APPDATA")
+            .map(|dir| std::path::PathBuf::from(dir).join("app.skuza.vodka").join("larp-thin-profile.on").is_file())
+            .unwrap_or(false);
+        env || marker
+    })
+}
+
+thread_local! {
+    /// This translator's slot (`MOST_THREADS` for other threads).
+    static MY_SLOT: std::cell::Cell<usize> = const { std::cell::Cell::new(MOST_THREADS) };
+}
+
+/// The op each translator slot is in now, plus one (0: between calls); for
+/// the wait report (`LARP_THIN_PROFILE`).
+static WORKER_OPS: [AtomicU64; MOST_THREADS] = [const { AtomicU64::new(0) }; MOST_THREADS];
+
+static P_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static P_CHUNK_US: AtomicU64 = AtomicU64::new(0);
+static P_CHUNK_MAX_US: AtomicU64 = AtomicU64::new(0);
+static P_CHUNK_SLOW: AtomicU64 = AtomicU64::new(0);
+static P_CALLS: AtomicU64 = AtomicU64::new(0);
+static P_SLOW_CALLS: AtomicU64 = AtomicU64::new(0);
+static P_SLOW_MAX_US: AtomicU64 = AtomicU64::new(0);
+static P_SLOW_CPU_US: AtomicU64 = AtomicU64::new(0);
+static P_CLAIMS: AtomicU64 = AtomicU64::new(0);
+static P_FIRST_US: AtomicU64 = AtomicU64::new(0);
+static P_FIRST_MAX_US: AtomicU64 = AtomicU64::new(0);
+static P_LOCK_US: AtomicU64 = AtomicU64::new(0);
+static P_LOCK_MAX_US: AtomicU64 = AtomicU64::new(0);
+static P_LOCK_SLOW: AtomicU64 = AtomicU64::new(0);
+static P_WAITS: AtomicU64 = AtomicU64::new(0);
+
+fn prof_chunk(us: u64) {
+    P_CHUNKS.fetch_add(1, Relaxed);
+    P_CHUNK_US.fetch_add(us, Relaxed);
+    P_CHUNK_MAX_US.fetch_max(us, Relaxed);
+    if us >= 10_000 {
+        P_CHUNK_SLOW.fetch_add(1, Relaxed);
+    }
+}
+
+fn prof_lock_wait(us: u64) {
+    P_LOCK_US.fetch_add(us, Relaxed);
+    P_LOCK_MAX_US.fetch_max(us, Relaxed);
+    if us >= 2_000 {
+        P_LOCK_SLOW.fetch_add(1, Relaxed);
+    }
+}
+
+/// Logs the translation profile of the interval since the last call and
+/// clears it (`LARP_THIN_PROFILE=1`).
+pub(crate) fn profile_report() {
+    if !profile_on() {
+        return;
+    }
+    let chunks = P_CHUNKS.swap(0, Relaxed);
+    let chunk_us = P_CHUNK_US.swap(0, Relaxed);
+    let chunk_max = P_CHUNK_MAX_US.swap(0, Relaxed);
+    let chunk_slow = P_CHUNK_SLOW.swap(0, Relaxed);
+    let calls = P_CALLS.swap(0, Relaxed);
+    let slow_calls = P_SLOW_CALLS.swap(0, Relaxed);
+    let slow_max = P_SLOW_MAX_US.swap(0, Relaxed);
+    let slow_cpu = P_SLOW_CPU_US.swap(0, Relaxed);
+    let claims = P_CLAIMS.swap(0, Relaxed);
+    let first_us = P_FIRST_US.swap(0, Relaxed);
+    let first_max = P_FIRST_MAX_US.swap(0, Relaxed);
+    let lock_us = P_LOCK_US.swap(0, Relaxed);
+    let lock_max = P_LOCK_MAX_US.swap(0, Relaxed);
+    let lock_slow = P_LOCK_SLOW.swap(0, Relaxed);
+    let waits = P_WAITS.swap(0, Relaxed);
+    if chunks == 0 && calls == 0 && waits == 0 {
+        return;
+    }
+    tracing::info!(
+        "thin profile: chunks={chunks} avg={:.2}ms max={:.1}ms over10ms={chunk_slow}; calls={calls} slow>5ms={slow_calls} slow_max={:.1}ms \
+         slow_cpu_avg={:.2}ms; claims={claims} first_chunk_avg={:.2}ms first_chunk_max={:.1}ms; lock_avg={:.3}ms lock_max={:.1}ms \
+         lock>2ms={lock_slow}; waits>5ms={waits}",
+        chunk_us as f64 / 1e3 / chunks.max(1) as f64,
+        chunk_max as f64 / 1e3,
+        slow_max as f64 / 1e3,
+        slow_cpu as f64 / 1e3 / slow_calls.max(1) as f64,
+        first_us as f64 / 1e3 / claims.max(1) as f64,
+        first_max as f64 / 1e3,
+        lock_us as f64 / 1e3 / chunks.max(1) as f64,
+        lock_max as f64 / 1e3,
+    );
+}
+
+/// The calling thread's CPU time (kernel and user), in microseconds.
+fn thread_cpu_us() -> u64 {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut c, mut e, mut k, mut u) = (zero, zero, zero, zero);
+    // SAFETY: the pseudo-handle of this thread and our own FILETIMEs.
+    if unsafe { GetThreadTimes(GetCurrentThread(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return 0;
+    }
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    (ft(k) + ft(u)) / 10
+}
+
+/// Times one call of a stream in [`translate`] while profiling; counts calls
+/// over 5 ms with their CPU time, and logs the op and its words when it took
+/// 20 ms or more (with `cpu_ms`: near `ms` when the call was doing work,
+/// near zero when it was blocked or off the CPU).
+struct CallTimer(Option<(std::time::Instant, u64, u64, usize, crate::tjit::LocalZones)>);
+
+impl CallTimer {
+    #[inline]
+    fn start(op: u64, len: usize) -> Self {
+        if !profile_on() {
+            return CallTimer(None);
+        }
+        P_CALLS.fetch_add(1, Relaxed);
+        let slot = MY_SLOT.get();
+        if slot < MOST_THREADS {
+            WORKER_OPS[slot].store(op + 1, Relaxed);
+        }
+        let zones = crate::tjit::local_now();
+        CallTimer(Some((std::time::Instant::now(), thread_cpu_us(), op, len, zones)))
+    }
+}
+
+impl Drop for CallTimer {
+    fn drop(&mut self) {
+        let Some((t, cpu_start, op, len, zones)) = self.0 else { return };
+        let slot = MY_SLOT.get();
+        if slot < MOST_THREADS {
+            WORKER_OPS[slot].store(0, Relaxed);
+        }
+        let us = t.elapsed().as_micros() as u64;
+        let cpu_us = thread_cpu_us().saturating_sub(cpu_start);
+        if us >= 5_000 {
+            P_SLOW_CALLS.fetch_add(1, Relaxed);
+            P_SLOW_MAX_US.fetch_max(us, Relaxed);
+            P_SLOW_CPU_US.fetch_add(cpu_us, Relaxed);
+            if us >= 20_000 {
+                let zones = crate::tjit::since_text(&zones);
+                tracing::info!(
+                    op = op_name(op),
+                    words = len,
+                    ms = format_args!("{:.1}", us as f64 / 1e3),
+                    cpu_ms = format_args!("{:.1}", cpu_us as f64 / 1e3),
+                    zones = %if zones.is_empty() { "none".to_owned() } else { zones },
+                    "thin profile: a list call took over 20 ms to translate"
+                );
+            }
+        }
+    }
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -1187,11 +1351,13 @@ impl Recording {
             let notified = res.as_ref().is_ok_and(|(_, r)| !r.timed_out());
             drop(res);
             if !notified {
-                // A full 5 ms of waiting: one existing +1 donation may go to +2.
-                if wait_start.elapsed() >= std::time::Duration::from_millis(5)
-                    && let Some((tail, token)) = candidate
-                {
-                    tail.timed_out(self, token, &WORKER_SLOTS, set_tail_priority_os);
+                // A couple of milliseconds of waiting: one existing +1 donation
+                // may go to +2, and more translators may be added.
+                if wait_start.elapsed() >= std::time::Duration::from_millis(2) {
+                    add_workers_for_wait(1);
+                    if let Some((tail, token)) = candidate {
+                        tail.timed_out(self, token, &WORKER_SLOTS, set_tail_priority_os);
+                    }
                 }
                 if !early_priority() {
                     self.required.store(true, Release);
@@ -1210,11 +1376,18 @@ impl Recording {
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with popping the next chunk under a single `self.inner` lock.
     fn run(self: &Arc<Self>) {
+        let prof = profile_on();
+        let run_start = prof.then(std::time::Instant::now);
+        let mut first_pending = prof;
         let mut prev: Option<(Vec<u64>, bool)> = None;
         let mut back: This = std::ptr::null();
         loop {
             let (chunk, wake_done) = {
+                let lock_t0 = prof.then(std::time::Instant::now);
                 let mut inner = held(&self.inner);
+                if let Some(t) = lock_t0 {
+                    prof_lock_wait(t.elapsed().as_micros() as u64);
+                }
                 if let Some((done_chunk, closed)) = prev.take() {
                     let done_words = done_chunk.len() as u64;
                     inner.kept.push(done_chunk);
@@ -1258,7 +1431,24 @@ impl Recording {
                             }
                             return;
                         }
-                        (next_chunk.unwrap(), wake)
+                        let next_chunk = next_chunk.unwrap();
+                        // At a chunk boundary: if a submission waits for another
+                        // recording, put this one back for a free worker and let
+                        // the awaited one go first.
+                        if !self.demanded()
+                            && WAITING_ON_TRANSLATORS.load(Acquire) != 0
+                            && urgent_queued()
+                        {
+                            inner.chunks.push_front(next_chunk);
+                            drop(inner);
+                            if wake {
+                                self.moved.notify_all();
+                            }
+                            held(&READY).push_back(self.clone());
+                            WORK.notify_one();
+                            return;
+                        }
+                        (next_chunk, wake)
                     }
                 } else {
                     let Some(chunk) = inner.chunks.pop_front() else {
@@ -1282,8 +1472,41 @@ impl Recording {
             if wake_done {
                 self.moved.notify_all();
             }
+            if first_pending {
+                P_CLAIMS.fetch_add(1, Relaxed);
+            }
+            let chunk_t0 = prof.then(std::time::Instant::now);
             // (A global table is read under [`reading`], at each draw.)
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            if let Some(t) = chunk_t0 {
+                let us = t.elapsed().as_micros() as u64;
+                prof_chunk(us);
+                if us >= 20_000 {
+                    tracing::info!(
+                        kind = self.kind,
+                        words = chunk.len(),
+                        ms = format_args!("{:.1}", us as f64 / 1e3),
+                        "thin profile: a chunk took over 20 ms to translate"
+                    );
+                }
+            }
+            if first_pending {
+                first_pending = false;
+                if let Some(t) = run_start {
+                    let us = t.elapsed().as_micros() as u64;
+                    P_FIRST_US.fetch_add(us, Relaxed);
+                    P_FIRST_MAX_US.fetch_max(us, Relaxed);
+                    if us >= 20_000 {
+                        tracing::info!(
+                            kind = self.kind,
+                            ms = format_args!("{:.1}", us as f64 / 1e3),
+                            handed = self.handed.load(Relaxed),
+                            words = self.remaining_work(),
+                            "thin profile: worker claim to first chunk over 20 ms"
+                        );
+                    }
+                }
+            }
             prev = Some((chunk, closed));
         }
     }
@@ -1354,66 +1577,173 @@ fn threads() -> usize {
     // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    // keeps both title and translator threads off each other's cores. At least
+    // 4: a submission that waits a few ms may add up to [`EXTRA_MOST`] more.
+    (cpus / 2).clamp(4, 8)
+}
+
+/// The most translators added on demand when a submission waits and the ready
+/// queue is long.
+const EXTRA_MOST: usize = 4;
+/// How long an added translator stays idle before it ends.
+const EXTRA_IDLE: std::time::Duration = std::time::Duration::from_millis(300);
+/// Bits of the added translators' slots in use (`BASE_THREADS + bit`).
+static EXTRA_BITS: AtomicU32 = AtomicU32::new(0);
+/// The translators there are at start ([`threads`]).
+static BASE_THREADS: AtomicUsize = AtomicUsize::new(0);
+
+fn fast_cores() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
+            Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+        )
+    })
+}
+
+/// A translator thread: `index` selects its table lane, `slot_index` its
+/// priority slot; an added one (`extra`) ends after [`EXTRA_IDLE`] without
+/// work.
+fn worker_loop(index: usize, slot_index: usize, extra: bool) {
+    let mode = priority_mode();
+    TRANSLATOR.set(true);
+    MY_SLOT.set(slot_index.min(MOST_THREADS - 1));
+    let base = BASE_THREADS.load(Relaxed).max(1);
+    SHARD.set(index % base);
+    if fast_cores() {
+        crate::host::frame_thread();
+    }
+    if mode.disable_throttling() {
+        crate::host::disable_thread_power_throttling();
+    }
+    if mode == PriorityMode::AboveNormal {
+        let _ = set_thread_priority_os(0, true, true);
+    }
+    let slot = &WORKER_SLOTS[slot_index.min(MOST_THREADS - 1)];
+    if mode == PriorityMode::Demand {
+        slot.register_current_thread();
+    }
+    let mut idle_since = std::time::Instant::now();
+    loop {
+        let mut backlog = false;
+        let recording = {
+            let mut ready = held(&READY);
+            loop {
+                if let Some(r) = pick_ready(&mut ready) {
+                    backlog = ready.len() > 16;
+                    break Some(r);
+                }
+                // A parked worker is never left raised.
+                slot.ensure_normal();
+                if extra {
+                    if idle_since.elapsed() >= EXTRA_IDLE {
+                        break None;
+                    }
+                    ready = WORK
+                        .wait_timeout(ready, std::time::Duration::from_millis(50))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                } else {
+                    ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        };
+        let Some(recording) = recording else { break };
+        if backlog {
+            spawn_extra_workers(2);
+        }
+        {
+            let token = pack_owner(slot_index.min(MOST_THREADS - 1), slot.begin_recording());
+            recording.owner.store(token, Release);
+            let _owner = OwnerGuard { owner: &recording.owner, worker: slot, token };
+            recording.run_guarded();
+        }
+        // Back to NORMAL before the next (maybe background) recording,
+        // except while a submission still waits for a queued one
+        // (`LARP_THIN_PRIORITY_HOLD`): it is raised again at once.
+        if !(priority_hold() && urgent_queued()) {
+            slot.ensure_normal();
+        }
+        idle_since = std::time::Instant::now();
+    }
+    slot.ensure_normal();
+    if extra {
+        let mut ctrl = held(&slot.ctrl);
+        if ctrl.handle != 0 {
+            // SAFETY: a handle duplicated by `duplicate_current_thread_handle` for this thread.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(ctrl.handle as _) };
+            ctrl.handle = 0;
+        }
+    }
+}
+
+/// Adds up to `want` translators for a burst of work; they end after
+/// [`EXTRA_IDLE`] idle, at most [`EXTRA_MOST`] together.
+fn spawn_extra_workers(want: usize) {
+    let base = BASE_THREADS.load(Relaxed);
+    if base == 0 || base >= MOST_THREADS {
+        return;
+    }
+    for _ in 0..want {
+        let mut bits = EXTRA_BITS.load(Relaxed);
+        let bit = loop {
+            let free = (!bits) & ((1u32 << EXTRA_MOST) - 1);
+            if free == 0 {
+                return;
+            }
+            let bit = free.trailing_zeros();
+            match EXTRA_BITS.compare_exchange_weak(bits, bits | (1 << bit), AcqRel, Relaxed) {
+                Ok(_) => break bit,
+                Err(now) => bits = now,
+            }
+        };
+        let slot_index = base + bit as usize;
+        if slot_index >= MOST_THREADS {
+            EXTRA_BITS.fetch_and(!(1 << bit), AcqRel);
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name(format!("larp-list-x{bit}"))
+            .spawn(move || {
+                worker_loop(slot_index, slot_index, true);
+                EXTRA_BITS.fetch_and(!(1 << bit), AcqRel);
+            });
+        if let Err(e) = spawned {
+            EXTRA_BITS.fetch_and(!(1 << bit), AcqRel);
+            tracing::warn!(error = %e, "deferred lists: could not add a translator");
+        }
+    }
+}
+
+/// A submission has waited a couple of milliseconds for `pending` recordings:
+/// add translators if the ready queue is long or any recording is awaited.
+fn add_workers_for_wait(pending: usize) {
+    if BASE_THREADS.load(Relaxed) == 0 {
+        return;
+    }
+    let ready = held(&READY).len();
+    if pending > 0 || ready > 16 {
+        spawn_extra_workers(2);
+    }
 }
 
 fn start() {
     let n = threads();
+    BASE_THREADS.store(n, Relaxed);
     let mode = priority_mode();
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
-    );
+    let fast = fast_cores();
     for i in 0..n {
-        let worker = move || {
-            TRANSLATOR.set(true);
-            SHARD.set(i.min(MOST_THREADS - 1));
-            if fast_cores {
-                crate::host::frame_thread();
-            }
-            if mode.disable_throttling() {
-                crate::host::disable_thread_power_throttling();
-            }
-            if mode == PriorityMode::AboveNormal {
-                let _ = set_thread_priority_os(0, true, true);
-            }
-            let slot = &WORKER_SLOTS[i.min(MOST_THREADS - 1)];
-            if mode == PriorityMode::Demand {
-                slot.register_current_thread();
-            }
-            loop {
-                let recording = {
-                    let mut ready = held(&READY);
-                    loop {
-                        if let Some(r) = pick_ready(&mut ready) {
-                            break r;
-                        }
-                        // A parked worker is never left raised.
-                        slot.ensure_normal();
-                        ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                {
-                    let token = pack_owner(i.min(MOST_THREADS - 1), slot.begin_recording());
-                    recording.owner.store(token, Release);
-                    let _owner = OwnerGuard { owner: &recording.owner, worker: slot, token };
-                    recording.run_guarded();
-                }
-                // Back to NORMAL before the next (maybe background) recording,
-                // except while a submission still waits for a queued one
-                // (`LARP_THIN_PRIORITY_HOLD`): it is raised again at once.
-                if !(priority_hold() && urgent_queued()) {
-                    slot.ensure_normal();
-                }
-            }
-        };
-        if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
+        let spawned = std::thread::Builder::new()
+            .name(format!("larp-list-{i}"))
+            .spawn(move || worker_loop(i, i, false));
+        if let Err(e) = spawned {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
     tracing::info!(
         threads = n,
+        extra = EXTRA_MOST,
         priority = mode.label(),
         largest_first = largest_first(),
         early_large = early_large_on(),
@@ -1421,7 +1751,7 @@ fn start() {
         early_priority = early_priority(),
         tail_boost = tail_boost().is_some(),
         disable_throttling = mode.disable_throttling(),
-        cores = if fast_cores { "fast" } else { "all" },
+        cores = if fast { "fast" } else { "all" },
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried)"
     );
 }
@@ -1541,6 +1871,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         // queued item in this batch over sleeping on an in-flight item.
         let wait_started = std::time::Instant::now();
         let mut logged = false;
+        let mut log_at = if profile_on() {
+            std::time::Duration::from_millis(5)
+        } else {
+            std::time::Duration::from_millis(20)
+        };
         loop {
             for rec in &pending {
                 if rec.done() {
@@ -1551,8 +1886,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if pending.is_empty() {
                 break;
             }
-            if !logged && wait_started.elapsed() >= std::time::Duration::from_millis(20) {
+            if (!logged || profile_on()) && wait_started.elapsed() >= log_at {
                 logged = true;
+                if profile_on() {
+                    log_at = wait_started.elapsed() + std::time::Duration::from_millis(100);
+                }
                 let ready_len = held(&READY).len();
                 let recs: Vec<String> = pending
                     .iter()
@@ -1577,13 +1915,45 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                         )
                     })
                     .collect();
-                tracing::info!(
-                    waited_ms = format_args!("{:.1}", wait_started.elapsed().as_secs_f64() * 1e3),
-                    pending = pending.len(),
-                    ready = ready_len,
-                    recordings = %recs.join(" | "),
-                    "deferred lists: a submission waited for its recordings"
-                );
+                if profile_on() {
+                    P_WAITS.fetch_add(1, Relaxed);
+                    // Busy workers: slot number, `+` when boosted, and the op each is in.
+                    let workers: String = WORKER_SLOTS
+                        .iter()
+                        .enumerate()
+                        .take(threads() + EXTRA_MOST)
+                        .filter_map(|(i, slot)| {
+                            let ep = slot.epoch.load(Acquire);
+                            if ep & 1 == 0 {
+                                return None;
+                            }
+                            let op = WORKER_OPS[i.min(MOST_THREADS - 1)].load(Relaxed);
+                            let name = if op == 0 { "between" } else { op_name(op - 1) };
+                            Some(format!(
+                                "{i}{}:{name}",
+                                if slot.boosted.load(Acquire) { "+" } else { "" }
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    tracing::info!(
+                        waited_ms = format_args!("{:.1}", wait_started.elapsed().as_secs_f64() * 1e3),
+                        pending = pending.len(),
+                        ready = ready_len,
+                        busy_workers = %workers,
+                        extra = EXTRA_BITS.load(Relaxed).count_ones(),
+                        recordings = %recs.join(" | "),
+                        "deferred lists: a submission waited for its recordings"
+                    );
+                } else {
+                    tracing::info!(
+                        waited_ms = format_args!("{:.1}", wait_started.elapsed().as_secs_f64() * 1e3),
+                        pending = pending.len(),
+                        ready = ready_len,
+                        recordings = %recs.join(" | "),
+                        "deferred lists: a submission waited for its recordings"
+                    );
+                }
             }
             let claimed = {
                 let mut ready = held(&READY);
@@ -1616,11 +1986,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 let notified = res.as_ref().is_ok_and(|(_, r)| !r.timed_out());
                 drop(res);
                 if !notified {
-                    // A full 5 ms of waiting: one existing +1 donation may go to +2.
-                    if wait_started.elapsed() >= std::time::Duration::from_millis(5)
-                        && let Some((tail, token)) = candidate
-                    {
-                        tail.timed_out(target, token, &WORKER_SLOTS, set_tail_priority_os);
+                    // A couple of milliseconds of waiting: one existing +1
+                    // donation may go to +2, and more translators may be added.
+                    if wait_started.elapsed() >= std::time::Duration::from_millis(2) {
+                        add_workers_for_wait(pending.len());
+                        if let Some((tail, token)) = candidate {
+                            tail.timed_out(target, token, &WORKER_SLOTS, set_tail_priority_os);
+                        }
                     }
                     if !early_priority() {
                         target.required.store(true, Release);
@@ -1817,6 +2189,13 @@ macro_rules! plain {
                 _ => return false,
             }
             true
+        }
+        /// The name of a plain op (`LARP_THIN_PROFILE`).
+        fn plain_name(op: u64) -> Option<&'static str> {
+            match op {
+                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
+                _ => None,
+            }
         }
     };
 }
@@ -2234,6 +2613,35 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
+/// The name of a recorded op (`LARP_THIN_PROFILE`).
+fn op_name(op: u64) -> &'static str {
+    if let Some(name) = plain_name(op) {
+        return name;
+    }
+    match op {
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARRIER",
+        BARRIER_GROUPS => "BARRIER_GROUPS",
+        VIEWPORTS => "VIEWPORTS",
+        SCISSORS => "SCISSORS",
+        BLEND_FACTOR => "BLEND_FACTOR",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
+        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
+        INDEX_BUFFER => "INDEX_BUFFER",
+        VERTEX_BUFFERS => "VERTEX_BUFFERS",
+        TARGETS => "TARGETS",
+        CLEAR_RTV => "CLEAR_RTV",
+        CLEAR_DSV => "CLEAR_DSV",
+        COPY_TEXTURE => "COPY_TEXTURE",
+        TABLE => "TABLE",
+        ROOT_VIEW => "ROOT_VIEW",
+        _ => "UNKNOWN",
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last
 /// one closed it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
@@ -2245,6 +2653,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         let w = &stream[i + 1..(i + 1 + len).min(stream.len())];
         i += 1 + len;
         calls += 1;
+        let _timer = CallTimer::start(op, len);
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }

@@ -795,7 +795,10 @@ impl Memo {
             },
             1,
         );
-        let (found, from, until, entry_end) = crate::shadow::find_with_span(address, len)?;
+        let (found, from, until, entry_end) = {
+            let _tjit = crate::tjit::scope(crate::tjit::MEMO_FIND);
+            crate::shadow::find_with_span(address, len)?
+        };
         // If `find_with_span` returned a real buffer span (more than this single byte),
         // insert at front of the MRU range array so subsequent offsets in the same buffer hit O(1).
         if until > address.saturating_add(1) {
@@ -2615,7 +2618,10 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find_ref(address, 1, Asker::RootCbv)?;
+    let shadow = {
+        let _tjit = crate::tjit::scope(crate::tjit::ROOT_FIND);
+        memo.find_ref(address, 1, Asker::RootCbv)?
+    };
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
@@ -2816,6 +2822,7 @@ impl Sent {
         (had.kind, had.value) = (kind as u8, value);
         add(if table { N::RootTables } else { N::RootViews }, 1);
         let l = &list.list;
+        let _tjit_set = crate::tjit::scope(crate::tjit::ROOT_SET);
         // SAFETY: the caller's.
         unsafe {
             match (kind, compute) {
@@ -4551,7 +4558,11 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
+            let found = {
+                let _tjit = crate::tjit::scope(crate::tjit::ROOT_FIND);
+                self.memo.find_ref(address, 1, Asker::RootSrv)
+            };
+            let Some(s) = found else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -5007,7 +5018,10 @@ impl State {
                 if completed.load(Ordering::Acquire) >= stamp {
                     return None;
                 }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let guard = {
+                    let _tjit = crate::tjit::scope(crate::tjit::HEAP_WAIT);
+                    lock.lock().unwrap_or_else(|e| e.into_inner())
+                };
                 (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
             }
             fn finish(self) {
@@ -5020,6 +5034,8 @@ impl State {
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        let _tjit_pass = crate::tjit::scope(crate::tjit::HEAP_PASS);
+        let _tjit_slots = crate::tjit::scope(crate::tjit::HEAP_SLOTS);
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -5103,6 +5119,7 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        drop(_tjit_slots);
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5111,9 +5128,13 @@ impl State {
         // helper threads and this one, so the loop below finds them made
         // instead of making each in turn under the pass's lock
         // (`crate::heappass`).
-        if alive && slots.len() >= crate::heappass::MIN_SLOTS {
-            crate::heappass::premake(heap, host, &slots);
-        }
+        let made = if alive && slots.len() >= crate::heappass::MIN_SLOTS {
+            let _tjit_premake = crate::tjit::scope(crate::tjit::HEAP_PREMAKE);
+            crate::heappass::premake(heap, host, &slots)
+        } else {
+            None
+        };
+        let _tjit_loop = crate::tjit::scope(crate::tjit::HEAP_LOOP);
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -5122,6 +5143,24 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            // The premade answer: `crate::heappass::premake` looked the slot
+            // up and made its copy on the helpers already, and the loop takes
+            // its answer instead of looking the slot up again (a scene load's
+            // burst, 92,000 slots, spent half the pass in this second look).
+            #[cfg(not(feature = "diagnostics"))]
+            if let Some(out) = made.as_deref() {
+                let now = out.at(n).as_ref().map(|(found, watch)| Picked {
+                    copy: found.as_ref().map(|((shadow, address, len), _)| {
+                        // (`Found::shared` takes the copy by value; the
+                        // answer stays in the premade table for the pass.)
+                        (std::sync::Arc::clone(shadow), *address, *address + *len)
+                    }),
+                    watch: *watch,
+                    entry: handle.and_then(crate::descriptor::entry_at),
+                });
+                picks.update(index, now);
+                continue;
+            }
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -5198,6 +5237,8 @@ impl State {
             }
             picks.update(index, now);
         }
+        drop(_tjit_loop);
+        let _tjit_spans = crate::tjit::scope(crate::tjit::HEAP_SPANS);
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans = picks.published_spans();
@@ -5230,6 +5271,16 @@ impl State {
                     shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                 }
             }
+        }
+        drop(_tjit_spans);
+        let took_ms = started.elapsed().as_millis() as u64;
+        if took_ms >= 20 {
+            tracing::info!(
+                slots = slots.len(),
+                copies = spans.len(),
+                long = took_ms,
+                "buffer views pass: the slots it looked at (a slow pass)"
+            );
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -5468,6 +5519,7 @@ impl State {
         list.bump_indirect_epoch();
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
+                let _tjit_cmd = crate::tjit::scope(crate::tjit::LIST_COMMAND);
                 // More than the host runs in one dimension: in parts.
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
@@ -5483,9 +5535,15 @@ impl State {
                 self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
+            _ => {
+                let _tjit_cmd = crate::tjit::scope(crate::tjit::LIST_COMMAND);
+                unsafe { list.list.Dispatch(x, y, z) }
+            }
         }
-        self.water_filter(list, p);
+        {
+            let _tjit_water = crate::tjit::scope(crate::tjit::WATER_FILTER);
+            self.water_filter(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8251,11 +8309,14 @@ impl State {
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
             list.note_gpu_work();
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _tjit_cmd = crate::tjit::scope(crate::tjit::LIST_COMMAND);
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8425,20 +8486,23 @@ impl State {
                 format!("indexed {indices}x{instances} from {first} base {base} instance {first_instance}")
             });
             list.note_gpu_work();
-            // SAFETY: an open list with everything set.
-            unsafe {
-                if expand_rects {
-                    list.list.DrawInstanced(
-                        crate::indirect::expand_rect_vertices(indices),
-                        instances,
-                        crate::indirect::expand_rect_vertices(first),
-                        first_instance,
-                    )
-                } else {
-                    list.list
-                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-                }
-            };
+            {
+                let _tjit_cmd = crate::tjit::scope(crate::tjit::LIST_COMMAND);
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    if expand_rects {
+                        list.list.DrawInstanced(
+                            crate::indirect::expand_rect_vertices(indices),
+                            instances,
+                            crate::indirect::expand_rect_vertices(first),
+                            first_instance,
+                        )
+                    } else {
+                        list.list
+                            .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                    }
+                };
+            }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);
             #[cfg(feature = "diagnostics")]
@@ -8532,6 +8596,7 @@ impl State {
             ));
             return false;
         }
+        let tjit_head = crate::tjit::scope(crate::tjit::INDIRECT_HEAD);
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8709,6 +8774,7 @@ impl State {
             }
             (clamped, at, exec_kind, exec_stride)
         };
+        drop(tjit_head);
         let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             why("no host signature");
@@ -8769,26 +8835,29 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached on `self.last_sig`.
         let signature = &self.last_sig.2.as_ref().unwrap().0;
-        if let Some((param, dword)) = parts {
-            unsafe {
-                for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+        {
+            let _tjit_cmd = crate::tjit::scope(crate::tjit::LIST_COMMAND);
+            if let Some((param, dword)) = parts {
+                unsafe {
+                    for part in 0..crate::indirect::SPLIT {
+                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    }
+                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
-            }
-            self.sent.forget(true, param);
-        } else {
-            unsafe {
-                list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                self.sent.forget(true, param);
+            } else {
+                unsafe {
+                    list.list.ExecuteIndirect(
+                        signature,
+                        max,
+                        bounded,
+                        at,
+                        counter.as_ref().map(|(s, _)| &s.buffer),
+                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                    )
+                }
             }
         }
         #[cfg(feature = "diagnostics")]

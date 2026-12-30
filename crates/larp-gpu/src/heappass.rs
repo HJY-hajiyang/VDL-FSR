@@ -22,8 +22,50 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 /// Below this many named slots the pass makes them itself.
 pub(crate) const MIN_SLOTS: usize = 64;
-/// Slots a thread takes at a time.
-const CHUNK: usize = 8;
+/// Slots a thread takes at a time. Four: a burst of thousands splits evenly
+/// over twelve threads, and the tail after the last claim is short.
+const CHUNK: usize = 4;
+
+/// A premade slot's answer for the pass's own loop: what
+/// `crate::descriptor::host::buffer_copy_watched` gives for the slot's view —
+/// the copy it reads and the title memory whose host copies decide it.
+/// `None` where the slot names no view of ours (or no copy of one).
+pub(crate) type Made = Option<(Option<((crate::shadow::Found, u64, u64), (u64, u64))>, (u64, u64))>;
+
+/// The answers of a job's slots, one cell each: written by the worker that
+/// claimed the chunk, read by the pass once every slot is made.
+pub(crate) struct MadeSlots {
+    cells: Box<[std::cell::UnsafeCell<Made>]>,
+}
+
+// SAFETY: chunks of a job do not overlap, so a cell is written by one worker
+// only; `premake` returns the answers after `Job::done` reached the slots'
+// count with AcqRel ordering, which puts every write before any read of a
+// cell.
+unsafe impl Sync for MadeSlots {}
+unsafe impl Send for MadeSlots {}
+
+impl MadeSlots {
+    fn new(len: usize) -> Self {
+        Self { cells: (0..len).map(|_| std::cell::UnsafeCell::new(None)).collect() }
+    }
+
+    /// The answer written for the slot at `at`: only after [`premake`]
+    /// returned.
+    pub(crate) fn at(&self, at: usize) -> &Made {
+        // SAFETY: see the impl's: every cell is written by then.
+        unsafe { &*self.cells[at].get() }
+    }
+
+    /// Writes the answer of the slot at `at`.
+    ///
+    /// SAFETY: the caller claimed the chunk holding `at`.
+    unsafe fn put(&self, at: usize, made: Made) {
+        // SAFETY: the caller claimed the chunk holding `at`; no other worker
+        // writes this cell.
+        unsafe { *self.cells[at].get() = made };
+    }
+}
 
 /// One pass's slots to make, for the helpers and the pass's thread.
 struct Job {
@@ -32,6 +74,8 @@ struct Job {
     /// `*const crate::descriptor::host::HostHeap`, as long.
     host: usize,
     slots: Box<[u32]>,
+    /// Each slot's answer, for the pass's own loop.
+    out: Arc<MadeSlots>,
     /// The next slot not yet taken.
     next: AtomicUsize,
     /// Slots made (or passed over): the job is over at `slots.len()`.
@@ -55,10 +99,17 @@ impl Job {
                 return;
             }
             let end = (start + CHUNK).min(self.slots.len());
-            for &index in &self.slots[start..end] {
-                if let Some(handle) = heap.handle(index) {
-                    host.mirror(index, handle, true);
-                }
+            for (at, &index) in self.slots[start..end].iter().enumerate() {
+                // The view the slot's record names, and the host copy the
+                // pass's loop would look up for it: the loop then reads the
+                // answer instead of looking the slot up again, which at a
+                // scene load's burst (92,000 slots) was half of the pass.
+                let made = heap
+                    .handle(index)
+                    .and_then(|handle| host.mirror(index, handle, true))
+                    .and_then(|view| crate::descriptor::host::buffer_copy_watched(&view));
+                // SAFETY: this worker claimed this chunk; its cells are its own.
+                unsafe { self.out.put(start + at, made) };
             }
             if self.done.fetch_add(end - start, Ordering::AcqRel) + (end - start) == self.slots.len() {
                 let pool = pool();
@@ -87,7 +138,10 @@ fn helpers() -> usize {
             Some(n) if n.parse::<usize>().is_ok() => n.parse::<usize>().unwrap_or(0).min(16),
             _ => {
                 let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-                (cpus / 2).clamp(2, 6)
+                // Every translating thread waits on the pass while it runs, so
+                // the helpers may take the cores they leave: a scene load's
+                // pass was 530 ms with six of them (a 16-thread machine).
+                cpus.saturating_sub(4).clamp(4, 12)
             }
         }
     })
@@ -134,18 +188,27 @@ fn start_helpers() {
 }
 
 /// Makes the buffer views of `slots` of `host` (the host side of `heap`)
-/// on the helpers and this thread, and returns once all are made.
-pub(crate) fn premake(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, slots: &[u32]) {
+/// on the helpers and this thread, and returns once all are made: their
+/// answers ([`MadeSlots`]) for the pass's own loop, which reads them instead
+/// of looking every slot up again. `None` where the pass should make them
+/// itself (too few slots, or no helpers).
+pub(crate) fn premake(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[u32],
+) -> Option<Arc<MadeSlots>> {
     if slots.len() < MIN_SLOTS || helpers() == 0 {
-        return;
+        return None;
     }
     let _zone = larp_tracy::zone!("draw: heap pass premake", "{} slots", slots.len());
     start_helpers();
     let pool = pool();
+    let out = Arc::new(MadeSlots::new(slots.len()));
     let job = Arc::new(Job {
         heap: std::ptr::from_ref(heap) as usize,
         host: std::ptr::from_ref(host) as usize,
         slots: slots.into(),
+        out: out.clone(),
         next: AtomicUsize::new(0),
         done: AtomicUsize::new(0),
     });
@@ -161,4 +224,5 @@ pub(crate) fn premake(heap: &crate::descriptor::Heap, host: &crate::descriptor::
     }
     // Taken down under the lock: a helper looking for work sees none.
     *g = None;
+    Some(out)
 }

@@ -161,7 +161,11 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = {
+        let _tjit = crate::tjit::scope(crate::tjit::STATE_LOCK);
+        state.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -2991,6 +2995,9 @@ mod thin;
 pub use thin::translators_awaited;
 /// Demand boosts granted to translators since start (hitch reports).
 pub(crate) use thin::boosts as thin_boosts;
+/// Logs the list-translation profile of the interval since the last call
+/// (`LARP_THIN_PROFILE=1`).
+pub(crate) use thin::profile_report as thin_profile_report;
 
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).

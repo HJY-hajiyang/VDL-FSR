@@ -756,31 +756,20 @@ pub(crate) fn share_pool() -> bool {
 }
 
 /// Whether the small host copies are packed into heaps they share
-/// (`crate::copyheaps`): on an AMD card whose budget is under
-/// [`ALIAS_SHARE_UNDER`] ([`packs_on`]), where a committed buffer of 64 KiB
-/// takes 256 KiB. Packing saves memory and nothing else, so other cards make
-/// each copy committed. `LARP_PACK_COPIES=1` or `0` says it for the run,
-/// whatever the card. (From the jaxe fork, GPL-3.0-or-later.)
+/// (`crate::copyheaps`): on for every card. Packing saves memory on an AMD
+/// card whose budget is under [`ALIAS_SHARE_UNDER`], and makes each copy a
+/// placed resource in a heap instead of an allocation of its own: a scene
+/// load's heap pass makes hundreds of copies at once and each committed one
+/// took the driver a long time. `LARP_PACK_COPIES=0` says no for the run.
+/// (From the jaxe fork, GPL-3.0-or-later.)
 pub(crate) fn pack_copies() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
         std::sync::LazyLock::new(|| match std::env::var("LARP_PACK_COPIES").as_deref() {
-            Ok("1") => Some(true),
             Ok("0") => Some(false),
+            Ok("1") => Some(true),
             _ => None,
         });
-    static BY_CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_CARD.get() {
-        Some(&pack) => pack,
-        None => figures().is_some_and(|f| {
-            *BY_CARD.get_or_init(|| packs_on(crate::host::host().is_some_and(|h| h.is_amd()), f.budget))
-        }),
-    })
-}
-
-/// [`pack_copies`]' rule by the card: an AMD card's, with a budget under
-/// [`ALIAS_SHARE_UNDER`].
-fn packs_on(amd: bool, budget: u64) -> bool {
-    amd && budget < ALIAS_SHARE_UNDER
+    ASKED.unwrap_or(true)
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),

@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
@@ -358,12 +359,33 @@ static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D
     return hr;
 }
 
+// Where a placement's time went (`larp_d3d12ma_texture_timed`): the device's answer and the 4 KiB
+// question (`info_ns`), the allocator's piece (`alloc_ns`), the placed texture (`create_ns`), and
+// whether the allocator grew its heaps (`grew`: a block added).
+struct PlaceTiming {
+    UINT64 info_ns = 0;
+    UINT64 alloc_ns = 0;
+    UINT64 create_ns = 0;
+    UINT32 grew = 0;
+};
+
+static UINT64 ns_since(std::chrono::steady_clock::time_point start) {
+    return static_cast<UINT64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+static UINT64 block_count(Heaps* heaps) {
+    D3D12MA::Budget own = {};
+    heaps->allocator->GetBudget(&own, nullptr);
+    return own.Stats.BlockCount;
+}
+
 // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
 // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
 // `larp_d3d12ma_texture`'s, without the 4.
 static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
                      const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+                     ID3D12Resource** texture, UINT32* how, PlaceTiming* timing) {
     *texture = nullptr;
     *how = 0;
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
@@ -372,6 +394,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     const UINT64 compact_block = 32ULL << 20;
     const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
     int pool = -1;
+    const UINT64 blocks_before = timing ? block_count(heaps) : 0;
+    const auto t_alloc = std::chrono::steady_clock::now();
     if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
         D3D12MA::ALLOCATION_DESC own = {};
         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
@@ -392,10 +416,17 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
             *how = 1;
         }
     }
+    if (timing) {
+        timing->alloc_ns += ns_since(t_alloc);
+        if (block_count(heaps) > blocks_before) timing->grew = 1;
+    }
     if (FAILED(hr)) return hr;
     Piece* piece = piece_for(heaps, allocation, pool);
     if (!piece) return E_OUTOFMEMORY;
-    return made_at(heaps, device, piece, desc, state, texture);
+    const auto t_create = std::chrono::steady_clock::now();
+    const HRESULT placed = made_at(heaps, device, piece, desc, state, texture);
+    if (timing) timing->create_ns += ns_since(t_create);
+    return placed;
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
@@ -406,14 +437,17 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
                               D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                              UINT64* bytes, UINT32* how, UINT64* saved) {
+                              UINT64* bytes, UINT32* how, UINT64* saved, PlaceTiming* timing) {
     D3D12_RESOURCE_DESC desc = *asked;
+    const auto t_info = std::chrono::steady_clock::now();
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
-    if (on_4k(heaps, device, &desc, &info)) {
+    const bool on4k = on_4k(heaps, device, &desc, &info);
+    if (timing) timing->info_ns = ns_since(t_info);
+    if (on4k) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how, timing))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;
@@ -421,7 +455,7 @@ static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RE
         desc.Alignment = 0;
     }
     *bytes = whole.SizeInBytes;
-    return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+    return place(heaps, device, &desc, &whole, false, state, grow, texture, how, timing);
 }
 
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
@@ -431,7 +465,31 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     *how = 0;
     *saved = 0;
     *bytes = 0;
-    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
+    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved, nullptr); });
+}
+
+// [`larp_d3d12ma_texture`], with where its time went (`LARP_SUBMIT_PROFILE`; off otherwise).
+extern "C" HRESULT larp_d3d12ma_texture_timed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                                 D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                                 UINT64* bytes, UINT32* how, UINT64* saved, UINT64* info_ns,
+                                                 UINT64* alloc_ns, UINT64* create_ns, UINT32* grew) {
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    *bytes = 0;
+    *info_ns = 0;
+    *alloc_ns = 0;
+    *create_ns = 0;
+    *grew = 0;
+    return guarded([&] {
+        PlaceTiming timing;
+        const HRESULT hr = texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved, &timing);
+        *info_ns = timing.info_ns;
+        *alloc_ns = timing.alloc_ns;
+        *create_ns = timing.create_ns;
+        *grew = timing.grew;
+        return hr;
+    });
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the

@@ -98,7 +98,7 @@ thread_local! {
 pub(crate) const PLACES: usize = Place::FrameWait as usize + 1;
 static STAGE_US: [AtomicU64; PLACES] = [const { AtomicU64::new(0) }; PLACES];
 
-fn profile_on() -> bool {
+pub(crate) fn profile_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let env = matches!(
@@ -128,9 +128,104 @@ thread_local! {
 fn account() {
     CURRENT.with(|c| {
         if let Some(cur) = c.borrow_mut().take() {
-            STAGE_US[cur.place as usize].fetch_add(cur.since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let us = cur.since.elapsed().as_micros() as u64;
+            STAGE_US[cur.place as usize].fetch_add(us, Ordering::Relaxed);
+            CAPTURE.with(|cap| {
+                if let Some(cap) = cap.borrow_mut().as_mut() {
+                    cap.places[cur.place as usize] += us;
+                }
+            });
         }
     });
+}
+
+/// Per-thread breakdown of one submission's preparation, started by
+/// [`capture_begin`] and logged by [`capture_end`] when it took 20 ms or more.
+struct Capture {
+    places: [u64; PLACES],
+    timed: [u64; TIMED],
+}
+
+thread_local! {
+    static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+}
+
+/// The names of the places, by `Place` value.
+const PLACE_NAMES: [&str; PLACES] = [
+    "lock",
+    "plan",
+    "blocked",
+    "sweep",
+    "begin",
+    "ask_once",
+    "steps",
+    "preludes",
+    "flush",
+    "snapshots",
+    "pieces_send",
+    "texture_send",
+    "small_send",
+    "card_before",
+    "execute",
+    "after",
+    "sync",
+    "title_queue",
+    "join",
+    "most",
+    "land",
+    "release",
+    "present",
+    "signal",
+    "wait",
+    "frame_wait",
+];
+
+/// Starts a per-thread capture of the submit stages and timed parts
+/// (`LARP_SUBMIT_PROFILE`), for [`capture_end`].
+pub(crate) fn capture_begin() {
+    if !profile_on() {
+        return;
+    }
+    account();
+    CAPTURE.with(|cap| {
+        *cap.borrow_mut() = Some(Capture {
+            places: [0; PLACES],
+            timed: [0; TIMED],
+        });
+    });
+}
+
+/// Ends the capture started by [`capture_begin`] and logs its breakdown when
+/// the preparation took `prep_us` (20 ms or more): which stage and which part
+/// of the preparation took the time.
+pub(crate) fn capture_end(prep_us: u64) {
+    if !profile_on() {
+        return;
+    }
+    account();
+    let cap = CAPTURE.with(|cap| cap.borrow_mut().take());
+    let Some(cap) = cap else { return };
+    if prep_us < 20_000 {
+        return;
+    }
+    let places: Vec<String> = PLACE_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| cap.places[*i] != 0)
+        .map(|(i, name)| format!("{name} {:.1}", cap.places[i] as f64 / 1e3))
+        .collect();
+    let timed: Vec<String> = TIMED_NAMES
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| cap.timed[*i] != 0)
+        .map(|(i, name)| format!("{name} {:.1}", cap.timed[i] as f64 / 1e3))
+        .collect();
+    tracing::info!(
+        prep_ms = format_args!("{:.1}", prep_us as f64 / 1e3),
+        "submission preparation over 20 ms (ms): stages: {}; parts: {}",
+        if places.is_empty() { "none".to_string() } else { places.join(", ") },
+        if timed.is_empty() { "none".to_string() } else { timed.join(", ") },
+    );
 }
 
 fn begin(place: Place) {
@@ -282,7 +377,13 @@ pub(crate) fn timed<R>(slot: usize, f: impl FnOnce() -> R) -> R {
     }
     let t = Instant::now();
     let r = f();
-    TIMED_US[slot].fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+    let us = t.elapsed().as_micros() as u64;
+    TIMED_US[slot].fetch_add(us, Ordering::Relaxed);
+    CAPTURE.with(|cap| {
+        if let Some(cap) = cap.borrow_mut().as_mut() {
+            cap.timed[slot] += us;
+        }
+    });
     r
 }
 

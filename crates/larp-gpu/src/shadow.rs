@@ -2620,15 +2620,28 @@ impl Shadow {
         } else {
             None
         };
+        // Placed with other copies in a slab of `crate::ownedslab` (small
+        // ones, their ranges reused once no submission reads them), else
+        // packed with other small copies where `crate::copyheaps` takes it,
+        // else on its own.
+        let mut slab = None;
         let (buffer, object_direct) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
-            // Packed with other small copies where `crate::copyheaps` takes
-            // it (an AMD card short of memory), else on its own.
-            None => (
-                crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
-                    .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
-                None,
-            ),
+            None => {
+                let pooled = crate::ownedslab::uploaded_buffer(size).map(|(buffer, placed)| {
+                    slab = Some(placed);
+                    buffer
+                });
+                let pooled = pooled
+                    .or_else(|| {
+                        crate::copyheaps::buffer(size, |heap, offset| {
+                            let _tjit = crate::tjit::scope(crate::tjit::COPY_MAKE);
+                            host()?.uav_buffer_from(heap, offset, size)
+                        })
+                    })
+                    .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
+                (pooled, None)
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2636,6 +2649,7 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4100,10 +4114,12 @@ pub(crate) fn trim_let_go(chosen: &[crate::cardmem::trim::Candidate]) -> crate::
 }
 
 fn buffers() -> std::sync::RwLockReadGuard<'static, Buffers> {
+    let _tjit = crate::tjit::scope(crate::tjit::SHADOW_LOCK);
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
 fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
+    let _tjit = crate::tjit::scope(crate::tjit::SHADOW_LOCK);
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
     // Under the lock, before anything changes: an answer a thread kept
     // ([`Kept`]) is given no more.
@@ -5379,14 +5395,29 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         };
         let bytes = seen.end - key.0;
         // Made with no lock held.
-        let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
-            Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
-                Some(fed) => fed,
-                None => Arc::new(mirrored(key.0, bytes, false)?),
-            },
-            Plan::Mirrored => Arc::new(mirrored(key.0, bytes, false)?),
+        let copy = {
+            let _tjit = crate::tjit::scope(crate::tjit::SHADOW_MAKE);
+            match plan {
+                Plan::Uploaded(object) => {
+                    let _tjit = crate::tjit::scope(crate::tjit::UPLOADED_COPY);
+                    Arc::new(Shadow::uploaded_copy(object)?)
+                }
+                Plan::Owned => {
+                    let _tjit = crate::tjit::scope(crate::tjit::OWNED_COPY);
+                    Arc::new(Shadow::owned_copy(key.0, bytes, false)?)
+                }
+                Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
+                    Some(fed) => fed,
+                    None => {
+                        let _tjit = crate::tjit::scope(crate::tjit::MIRRORED_COPY);
+                        Arc::new(mirrored(key.0, bytes, false)?)
+                    }
+                },
+                Plan::Mirrored => {
+                    let _tjit = crate::tjit::scope(crate::tjit::MIRRORED_COPY);
+                    Arc::new(mirrored(key.0, bytes, false)?)
+                }
+            }
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -5420,6 +5451,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
+                let _tjit = crate::tjit::scope(crate::tjit::SHADOW_FIRST);
                 match first_sends(copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
@@ -5496,7 +5528,11 @@ fn lost(copy: Arc<Shadow>) {
 /// size and the upload memory of its first fill.
 fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     static MAKING: Mutex<()> = Mutex::new(());
-    let making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    let making = {
+        let _tjit = crate::tjit::scope(crate::tjit::FED_WAIT);
+        MAKING.lock().unwrap_or_else(|e| e.into_inner())
+    };
+    let _tjit_body = crate::tjit::scope(crate::tjit::FED_BODY);
     if !crate::heapfeed::feeding(start, len) {
         return None;
     }
@@ -5537,14 +5573,25 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         // If placement fails, the caller still has a usable system shadow.
         on_card = Some(card_for(size, &mut spilled)?);
     }
-    let Some((buffer, data)) = host.shared_buffer(crate::hostmem::Pool::Copies, size) else {
+    let shared = {
+        let _tjit = crate::tjit::scope(crate::tjit::SHARED_BUF);
+        host.shared_buffer(crate::hostmem::Pool::Copies, size)
+    };
+    let Some((buffer, data)) = shared else {
         if on_card.is_some() {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         }
         return None;
     };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match on_card.or_else(|| card_for(size, &mut spilled)) {
+    let card_made = match on_card {
+        Some(c) => Some(c),
+        None => {
+            let _tjit = crate::tjit::scope(crate::tjit::CARD_FOR);
+            card_for(size, &mut spilled)
+        }
+    };
+    let (buffer, card) = match card_made {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");

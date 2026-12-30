@@ -839,6 +839,53 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+        // The textures a barrier names whose host copies are not made yet:
+        // made here ahead, in parallel where there are many. A scene load's
+        // big barrier names hundreds, and making their copies and twins one
+        // by one on the translating thread held its submission for hundreds
+        // of ms while every other translating thread waited on it.
+        {
+            let mut missing: Vec<usize> = Vec::new();
+            for group in groups {
+                if group.kind != GROUP_TEXTURE || group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+                    continue;
+                }
+                // SAFETY: the group holds `count` texture barriers.
+                let records = unsafe {
+                    std::slice::from_raw_parts(group.records.cast::<TextureRecord>(), group.count as usize)
+                };
+                for r in records {
+                    if r.resource != 0
+                        && !missing.contains(&r.resource)
+                        && crate::resource::host_copy_made(r.resource as crate::object::This).is_none()
+                    {
+                        missing.push(r.resource);
+                    }
+                }
+            }
+            if missing.len() >= 8 {
+                // Up to twelve: a 16-thread machine's translating threads all
+                // wait on this list's submission while the copies are made.
+                let workers = missing.len().min(12);
+                let chunk = missing.len().div_ceil(workers);
+                let mut parts = missing.chunks(chunk);
+                if let Some(first) = parts.next() {
+                    let rest: Vec<&[usize]> = parts.collect();
+                    std::thread::scope(|s| {
+                        for part in rest {
+                            s.spawn(move || {
+                                for &resource in part {
+                                    let _ = crate::resource::host_side(resource as crate::object::This);
+                                }
+                            });
+                        }
+                        for &resource in first {
+                            let _ = crate::resource::host_side(resource as crate::object::This);
+                        }
+                    });
+                }
+            }
+        }
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -880,7 +927,10 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                                 read.told.push((r.resource, r.layout[1]));
                             }
                         }
-                        read.texture(r);
+                        {
+                            let _tjit = crate::tjit::scope(crate::tjit::BARRIER_TEX);
+                            read.texture(r);
+                        }
                     }
                 }
                 _ => {
@@ -1796,14 +1846,18 @@ impl Batch {
 /// say of each texture (`HostList::stated`). Whether an entry orders
 /// execute-indirect after it.
 pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bool {
+    let _tjit = crate::tjit::scope(crate::tjit::BARRIER_GROUPS);
     thread_local! {
         static READ: std::cell::RefCell<Read> = Default::default();
     }
     READ.with_borrow_mut(|read| {
-        self::read(count, groups, read);
-        read.widen();
-        read.host_access();
-        dedup_globals(&mut read.kept);
+        {
+            let _tjit_read = crate::tjit::scope(crate::tjit::BARRIER_READ);
+            self::read(count, groups, read);
+            read.widen();
+            read.host_access();
+            dedup_globals(&mut read.kept);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1841,7 +1895,10 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            {
+                let _tjit_record = crate::tjit::scope(crate::tjit::BARRIER_RECORD);
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }

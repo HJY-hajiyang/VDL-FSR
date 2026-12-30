@@ -37,8 +37,12 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_STATES, ID3D12Resource,
+};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
 use windows::core::{HRESULT, Interface};
 
@@ -54,6 +58,22 @@ unsafe extern "C" {
         bytes: *mut u64,
         how: *mut u32,
         saved: *mut u64,
+    ) -> HRESULT;
+    #[allow(clippy::too_many_arguments)]
+    fn larp_d3d12ma_texture_timed(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        desc: *const D3D12_RESOURCE_DESC,
+        state: i32,
+        grow: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+        how: *mut u32,
+        saved: *mut u64,
+        info_ns: *mut u64,
+        alloc_ns: *mut u64,
+        create_ns: *mut u64,
+        grew: *mut u32,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
@@ -178,6 +198,108 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
         .as_ref()
 }
 
+/// Per-placement times and sizes while profiling (`LARP_SUBMIT_PROFILE`,
+/// reported by [`profile_report`] with the submit stages).
+static TEX_CALLS: AtomicU64 = AtomicU64::new(0);
+static TEX_US: AtomicU64 = AtomicU64::new(0);
+static TEX_MAX_US: AtomicU64 = AtomicU64::new(0);
+static TEX_SLOW: AtomicU64 = AtomicU64::new(0);
+static TEX_INFO_US: AtomicU64 = AtomicU64::new(0);
+static TEX_ALLOC_US: AtomicU64 = AtomicU64::new(0);
+static TEX_CREATE_US: AtomicU64 = AtomicU64::new(0);
+static TEX_GREW: AtomicU64 = AtomicU64::new(0);
+static TEX_BUCKETS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[allow(clippy::too_many_arguments)]
+fn profile_note(
+    desc: &D3D12_RESOURCE_DESC,
+    total_us: u64,
+    info_ns: u64,
+    alloc_ns: u64,
+    create_ns: u64,
+    grew: bool,
+    bytes: u64,
+    how: u32,
+    grow: bool,
+) {
+    let (info_us, alloc_us, create_us) = (info_ns / 1000, alloc_ns / 1000, create_ns / 1000);
+    TEX_CALLS.fetch_add(1, Ordering::Relaxed);
+    TEX_US.fetch_add(total_us, Ordering::Relaxed);
+    TEX_MAX_US.fetch_max(total_us, Ordering::Relaxed);
+    TEX_INFO_US.fetch_add(info_us, Ordering::Relaxed);
+    TEX_ALLOC_US.fetch_add(alloc_us, Ordering::Relaxed);
+    TEX_CREATE_US.fetch_add(create_us, Ordering::Relaxed);
+    if grew {
+        TEX_GREW.fetch_add(1, Ordering::Relaxed);
+    }
+    let bucket = if bytes < (64 << 10) {
+        0
+    } else if bytes < (1 << 20) {
+        1
+    } else if bytes < (16 << 20) {
+        2
+    } else {
+        3
+    };
+    TEX_BUCKETS[bucket].fetch_add(1, Ordering::Relaxed);
+    if total_us >= 5_000 {
+        TEX_SLOW.fetch_add(1, Ordering::Relaxed);
+        let target_flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0;
+        tracing::info!(
+            width = desc.Width,
+            height = desc.Height,
+            depth = desc.DepthOrArraySize,
+            mips = desc.MipLevels,
+            format = desc.Format.0,
+            target = desc.Flags.0 & target_flags != 0,
+            bytes,
+            how,
+            grow,
+            grew,
+            total_ms = format_args!("{:.1}", total_us as f64 / 1e3),
+            info_ms = format_args!("{:.1}", info_us as f64 / 1e3),
+            alloc_ms = format_args!("{:.1}", alloc_us as f64 / 1e3),
+            create_ms = format_args!("{:.1}", create_us as f64 / 1e3),
+            "placed textures profile: a placement took over 5 ms"
+        );
+    }
+}
+
+/// Logs the texture placements' times and sizes since the last call and
+/// clears them (`LARP_SUBMIT_PROFILE`).
+pub(crate) fn profile_report() {
+    if !crate::submitzones::profile_on() {
+        return;
+    }
+    let calls = TEX_CALLS.swap(0, Ordering::Relaxed);
+    if calls == 0 {
+        return;
+    }
+    let total_us = TEX_US.swap(0, Ordering::Relaxed);
+    let max_us = TEX_MAX_US.swap(0, Ordering::Relaxed);
+    let slow = TEX_SLOW.swap(0, Ordering::Relaxed);
+    let info_us = TEX_INFO_US.swap(0, Ordering::Relaxed);
+    let alloc_us = TEX_ALLOC_US.swap(0, Ordering::Relaxed);
+    let create_us = TEX_CREATE_US.swap(0, Ordering::Relaxed);
+    let grew = TEX_GREW.swap(0, Ordering::Relaxed);
+    let buckets: [u64; 4] = TEX_BUCKETS.each_ref().map(|b| b.swap(0, Ordering::Relaxed));
+    let n = calls as f64;
+    tracing::info!(
+        "placed textures profile: placements={calls} total={:.1}ms avg={:.2}ms max={:.1}ms over5ms={slow}; \
+         avg info/alloc/create={:.2}/{:.2}/{:.2}ms; heap_grew={grew}; size <64K={} 64K-1M={} 1M-16M={} >=16M={}",
+        total_us as f64 / 1e3,
+        total_us as f64 / 1e3 / n,
+        max_us as f64 / 1e3,
+        info_us as f64 / 1e3 / n,
+        alloc_us as f64 / 1e3 / n,
+        create_us as f64 / 1e3 / n,
+        buckets[0],
+        buckets[1],
+        buckets[2],
+        buckets[3],
+    );
+}
+
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it). `None`, said once, if the allocator or the host refuses
@@ -192,24 +314,50 @@ pub(crate) fn texture(
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(allocator.block);
+    let prof = crate::submitzones::profile_on();
     let made_t0 = std::time::Instant::now();
+    let mut timing = (0u64, 0u64, 0u64, 0u32);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
-        larp_d3d12ma_texture(
-            allocator.raw,
-            host.device.as_raw(),
-            desc,
-            state.0,
-            grow.into(),
-            &mut texture,
-            &mut bytes,
-            &mut how,
-            &mut saved,
-        )
+        if prof {
+            larp_d3d12ma_texture_timed(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+                &mut timing.0,
+                &mut timing.1,
+                &mut timing.2,
+                &mut timing.3,
+            )
+        } else {
+            larp_d3d12ma_texture(
+                allocator.raw,
+                host.device.as_raw(),
+                desc,
+                state.0,
+                grow.into(),
+                &mut texture,
+                &mut bytes,
+                &mut how,
+                &mut saved,
+            )
+        }
     };
-    crate::host::note_hitch_us(crate::host::HITCH_TEX_MAKE, made_t0.elapsed().as_micros() as u64);
+    let made_us = made_t0.elapsed().as_micros() as u64;
+    crate::host::note_hitch_us(crate::host::HITCH_TEX_MAKE, made_us);
     crate::host::note_hitch_us(crate::host::HITCH_TEX_COUNT, 1);
+    if prof {
+        // SAFETY: the caller holds a whole description for the call.
+        let d = unsafe { &*desc };
+        profile_note(d, made_us, timing.0, timing.1, timing.2, timing.3 != 0, bytes, how, grow);
+    }
     if made.is_err() || texture.is_null() {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {

@@ -670,6 +670,18 @@ pub(crate) fn owned_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
     crate::poolheap::hold(&buffer, &heap).then_some((buffer, placed))
 }
 
+/// A buffer object's copy ([`crate::shadow`]'s `uploaded_copy`): the small
+/// ones placed in slabs shared with other copies, marked as the uploaded
+/// pool's (`[`PoolKind::Uploaded`]`), so a freed range is reused after the
+/// submissions that read it finish rather than making a heap of its own each
+/// time (a scene load's heap pass made one per sixteen copies: `copy_place`
+/// 97 ms of it). Zeroed as a committed buffer is; a reused range is cleared
+/// on the copy queue before its next use. `None` where it is not pooled: the
+/// caller packs it in `crate::copyheaps` or makes it committed.
+pub(crate) fn uploaded_buffer(size: u64) -> Option<(ID3D12Resource, Placed)> {
+    shadow_buffer(size, false)
+}
+
 /// Adapted from larpcity/larp#5400. Retain the heap on the resource
 /// itself before publishing it, including when it is a staging buffer
 /// whose lifetime can extend past the shadow's.

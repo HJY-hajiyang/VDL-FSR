@@ -820,6 +820,7 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     if this.is_null() {
         return None;
     }
+    let _tjit = crate::tjit::scope(crate::tjit::PIPE_READY);
     make::ready(&pipeline(this).host)
 }
 

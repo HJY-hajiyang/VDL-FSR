@@ -1986,11 +1986,13 @@ pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> boo
 }
 
 fn map() -> std::sync::RwLockWriteGuard<'static, Option<Structures>> {
+    let _tjit = crate::tjit::scope(crate::tjit::RT_MAP);
     MAP.write().unwrap_or_else(|e| e.into_inner())
 }
 
 #[inline]
 fn map_read() -> std::sync::RwLockReadGuard<'static, Option<Structures>> {
+    let _tjit = crate::tjit::scope(crate::tjit::RT_MAP);
     MAP.read().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -2724,6 +2726,7 @@ pub(crate) fn released(at: usize, len: usize) {
 /// ([`SLOT_INSTANCES`]): for the empty top level, or one with no instances, the pool's start
 /// (a top level with no instances has no hit, so it is not read).
 pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u32) -> Option<(u64, u64)> {
+    let _tjit = crate::tjit::scope(crate::tjit::RT_STRUCT);
     #[cfg(feature = "diagnostics")]
     if let (Some(t), Some(k)) = (title, u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program)) {
         with(&BOUND_TOPS, |m| m.insert((k, view), t));
@@ -3439,6 +3442,7 @@ unsafe impl Send for Slots {}
 static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
+    let _tjit = crate::tjit::scope(crate::tjit::RT_SLOTS);
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
 }
 

@@ -47,8 +47,88 @@ pub const STAND_RETAKEN: usize = 32;
 pub const STAND_COUNTS: usize = 33;
 pub const STAND_WORK: usize = 34;
 pub const STAND_REUSE: usize = 35;
+/// `pipeline::host_pipeline` (its `make::ready`, including any wait).
+pub const PIPE_READY: usize = 36;
+/// `State::execute_indirect` before `bind`: the indirect arguments' copies, water/parts checks.
+pub const INDIRECT_HEAD: usize = 37;
+/// `barriers::title_groups`: the title's barrier groups as one call.
+pub const BARRIER_GROUPS: usize = 38;
+/// `list::with_state`: waiting for the list's state lock.
+pub const STATE_LOCK: usize = 39;
+/// `barriers::title_groups`: reading the title's groups (`read`, `host_side`, ...).
+pub const BARRIER_READ: usize = 40;
+/// `barriers::title_groups`: recording the barrier call on the host list.
+pub const BARRIER_RECORD: usize = 41;
+/// The D3D12 command call of a translated draw, dispatch or indirect execution
+/// (`DrawInstanced`, `Dispatch`, `ExecuteIndirect`, ...).
+pub const LIST_COMMAND: usize = 42;
+/// `State::water_filter` after a dispatch.
+pub const WATER_FILTER: usize = 43;
+/// `Sent::set`: the D3D12 root view/table binding call.
+pub const ROOT_SET: usize = 44;
+/// `root_srv` / `root_view`: the memo lookup of a root view's host copy.
+pub const ROOT_FIND: usize = 45;
+/// `Memo::find_ref`'s cold lookup into `shadow::find_with_span`.
+pub const MEMO_FIND: usize = 46;
+/// `shadow::buffers` / `buffers_mut`: taking the buffer table's lock.
+pub const SHADOW_LOCK: usize = 47;
+/// `shadow::lookup`: making a buffer's host copy (allocation and bytes).
+pub const SHADOW_MAKE: usize = 48;
+/// `shadow::lookup`: `first_sends` (the copy's first upload memory).
+pub const SHADOW_FIRST: usize = 49;
+/// `resource::hosted`: taking the texture's `making` lock.
+pub const HOST_MAKING: usize = 50;
+/// `resource::hosted`: `host_texture` (the host copy's allocation).
+pub const HOST_TEXTURE: usize = 51;
+/// `resource::hosted`: `texevents::object_made`.
+pub const HOST_EVENTS: usize = 52;
+/// `resource::hosted`: `descriptor::texture_made`.
+pub const HOST_DESC: usize = 53;
+/// `barriers::read`: one texture entry's `host_side`.
+pub const BARRIER_TEX: usize = 54;
+/// `rt::structure`: a translated dispatch's structure view lookup.
+pub const RT_STRUCT: usize = 55;
+/// `rt::map` / `rt::map_read`: taking the structures table's lock.
+pub const RT_MAP: usize = 56;
+/// `rt::heap_slots`: taking the heap slots' lock.
+pub const RT_SLOTS: usize = 57;
+/// `shadow::mirrored`: `host.shared_buffer` (the copy's CPU-visible buffer).
+pub const SHARED_BUF: usize = 58;
+/// `shadow::mirrored`: `card_for` (the copy's card buffer).
+pub const CARD_FOR: usize = 59;
+/// `resource::hosted`: `twin_texture`.
+pub const TWIN: usize = 60;
+/// `State::heap_buffers`: the pass itself (after it took the pass lock).
+pub const HEAP_PASS: usize = 61;
+/// `State::heap_buffers`: waiting for another thread's pass of this frame.
+pub const HEAP_WAIT: usize = 62;
+/// `shadow::fed_for`: waiting on the fed heap's `MAKING` lock.
+pub const FED_WAIT: usize = 63;
+/// `shadow::fed_for`: making the fed heap and its first fill.
+pub const FED_BODY: usize = 64;
+/// `shadow::lookup`: a buffer object's uploaded copy.
+pub const UPLOADED_COPY: usize = 65;
+/// `shadow::lookup`: a GPU-owned buffer's copy.
+pub const OWNED_COPY: usize = 66;
+/// `shadow::lookup`: a mirrored copy (CPU buffer + card buffer).
+pub const MIRRORED_COPY: usize = 67;
+/// `copyheaps::place`: a packed copy's place in a shared heap (and the heap
+/// it needs made).
+pub const COPY_PLACE: usize = 68;
+/// `copyheaps::buffer`: `CreatePlacedResource` of a packed copy.
+pub const COPY_MAKE: usize = 69;
+/// `draw::heap_buffers`: naming the slots a pass looks at (changes, releases,
+/// refreshes; the first pass takes the whole heap).
+pub const HEAP_SLOTS: usize = 70;
+/// `draw::heap_buffers`: `heappass::premake` (the slots' copies made on the
+/// helpers and this thread, and the wait for the last).
+pub const HEAP_PREMAKE: usize = 71;
+/// `draw::heap_buffers`: the pass's own loop over the named slots.
+pub const HEAP_LOOP: usize = 72;
+/// `draw::heap_buffers`: the copies' spans and their refresh recording.
+pub const HEAP_SPANS: usize = 73;
 
-const SLOTS: usize = 36;
+const SLOTS: usize = 74;
 const NAMES: [&str; SLOTS] = [
     "descriptor_fill_gfx",
     "descriptor_fill_compute",
@@ -86,6 +166,44 @@ const NAMES: [&str; SLOTS] = [
     "stand_counts",
     "stand_work",
     "stand_reuse",
+    "pipe_ready",
+    "indirect_head",
+    "barrier_groups",
+    "state_lock",
+    "barrier_read",
+    "barrier_record",
+    "list_command",
+    "water_filter",
+    "root_set",
+    "root_find",
+    "memo_find",
+    "shadow_lock",
+    "shadow_make",
+    "shadow_first",
+    "host_making",
+    "host_texture",
+    "host_events",
+    "host_desc",
+    "barrier_tex",
+    "rt_struct",
+    "rt_map",
+    "rt_slots",
+    "shared_buf",
+    "card_for",
+    "twin",
+    "heap_pass",
+    "heap_wait",
+    "fed_wait",
+    "fed_body",
+    "uploaded_copy",
+    "owned_copy",
+    "mirrored_copy",
+    "copy_place",
+    "copy_make",
+    "heap_slots",
+    "heap_premake",
+    "heap_loop",
+    "heap_spans",
 ];
 
 static CALLS: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
@@ -130,15 +248,20 @@ const LIST_PATH_NAMES: [&str; LIST_PATHS] = [
 
 /// Whether the probes are on. Off by default: each probe times every call
 /// and counts every record, which slows the draw translation the probes
-/// measure. Set `LARP_TJIT_PROFILE=1` / `on` to enable them.
+/// measure. Set `LARP_TJIT_PROFILE=1` / `on`, or the marker file
+/// `%APPDATA%\app.skuza.vodka\larp-tjit-profile.on`, to enable them.
 #[inline]
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        let env = matches!(
             std::env::var("LARP_TJIT_PROFILE").ok().as_deref().map(str::trim),
             Some("1" | "on" | "ON" | "true" | "TRUE" | "yes" | "YES")
-        )
+        );
+        let marker = std::env::var_os("APPDATA")
+            .map(|dir| std::path::PathBuf::from(dir).join("app.skuza.vodka").join("larp-tjit-profile.on").is_file())
+            .unwrap_or(false);
+        env || marker
     })
 }
 
@@ -366,12 +489,48 @@ pub struct Scope {
     start: Instant,
 }
 
+thread_local! {
+    /// This thread's nanoseconds per slot so far, for one slow call's own
+    /// breakdown (`thin` profile).
+    static LOCAL_NANOS: RefCell<[u64; SLOTS]> = const { RefCell::new([0; SLOTS]) };
+}
+
 impl Drop for Scope {
     #[inline]
     fn drop(&mut self) {
+        let ns = self.start.elapsed().as_nanos() as u64;
         CALLS[self.slot].fetch_add(1, Ordering::Relaxed);
-        NANOS[self.slot].fetch_add(self.start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        NANOS[self.slot].fetch_add(ns, Ordering::Relaxed);
+        let _ = LOCAL_NANOS.try_with(|l| {
+            if let Ok(mut l) = l.try_borrow_mut() {
+                l[self.slot] = l[self.slot].wrapping_add(ns);
+            }
+        });
     }
+}
+
+/// This thread's zone times so far (compare with [`since_text`]).
+#[derive(Clone, Copy)]
+pub struct LocalZones([u64; SLOTS]);
+
+/// This thread's zone times now; zeros when probes are off.
+#[inline]
+pub fn local_now() -> LocalZones {
+    LocalZones(LOCAL_NANOS.try_with(|l| l.try_borrow().map(|l| *l).unwrap_or([0; SLOTS])).unwrap_or([0; SLOTS]))
+}
+
+/// The zones that advanced since `before`, as `name ms` (nested zones
+/// included), only those of 0.1 ms or more; empty when none.
+pub fn since_text(before: &LocalZones) -> String {
+    let after = local_now();
+    let mut parts: Vec<String> = Vec::new();
+    for i in 0..SLOTS {
+        let ns = after.0[i].wrapping_sub(before.0[i]);
+        if ns >= 100_000 {
+            parts.push(format!("{} {:.1}", NAMES[i], ns as f64 / 1e6));
+        }
+    }
+    parts.join(", ")
 }
 
 /// Starts timing `slot` when probes are on; `None` otherwise.
